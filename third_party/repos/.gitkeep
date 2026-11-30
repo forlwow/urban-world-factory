@@ -1,0 +1,2 @@
+# Cloned third-party source repositories live here and are ignored by Git.
+# Run: python scripts/setup_third_party.py <lib_name>

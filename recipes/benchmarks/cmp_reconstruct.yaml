@@ -1,0 +1,43 @@
+# Same-stage A/B & Cross-layer Integrated comparison recipe:
+# Compares atomic gs2d vs atomic pgsr vs cross-layer omnire on the exact same RawCapture.
+name: cmp_reconstruct
+description: Benchmark gs2d vs pgsr vs cross-layer OmniRe on a shared RawCapture.
+robot_config: configs/robots/lynx_s10.yaml
+scene_config: configs/scenes/campus_stairs.yaml
+
+steps:
+  - id: ingest
+    op: deeprobotics_s10.rosbag_ingest
+
+  # Branch A: atomic 2DGS -> Isaac S10 -> Physics Verify
+  - id: recon_gs2d
+    op: gs2d.reconstruct
+    inputs_from: [ingest]
+  - id: sim_gs2d
+    op: deeprobotics_s10.isaac_rollout
+    inputs_from: [recon_gs2d]
+  - id: verify_gs2d
+    op: native.verify.physics_rules
+    inputs_from: [sim_gs2d]
+
+  # Branch B: atomic PGSR -> Isaac S10 -> Physics Verify
+  - id: recon_pgsr
+    op: pgsr.reconstruct
+    inputs_from: [ingest]
+  - id: sim_pgsr
+    op: deeprobotics_s10.isaac_rollout
+    inputs_from: [recon_pgsr]
+  - id: verify_pgsr
+    op: native.verify.physics_rules
+    inputs_from: [sim_pgsr]
+
+  # Branch C: cross-layer integrated OmniRe (RawCapture -> SceneAsset + RolloutEpisode directly!)
+  - id: omnire_e2e
+    op: omnire.end_to_end
+    inputs_from: [ingest]
+  - id: fixer_omnire
+    op: nvidia_fixer.repair
+    inputs_from: [omnire_e2e]
+  - id: verify_omnire
+    op: native.verify.physics_rules
+    inputs_from: [fixer_omnire]

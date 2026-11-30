@@ -1,0 +1,31 @@
+# Minimal MVP recipe (Weeks 2-4): Static 2DGS campus + S10 Isaac Lab + L4a Physics Verifier
+# Notice Fixer, Pearl CF, and VLM steps are cleanly omitted without changing any source code.
+name: mvp_s10_static
+description: Minimal single-4090 MVP loop for Lynx S10 on reconstructed campus micro-terrain.
+robot_config: configs/robots/lynx_s10.yaml
+scene_config: configs/scenes/campus_stairs.yaml
+
+steps:
+  - id: ingest
+    op: deeprobotics_s10.rosbag_ingest
+    params:
+      bag_path: ${WM_DATA_ROOT}/01_artifacts/raw_captures/campus_stairs_01__s10_bag
+
+  - id: recon
+    op: gs2d.reconstruct
+    params:
+      iterations: 30000
+      extract_collision_mesh: true
+
+  - id: sim
+    op: deeprobotics_s10.isaac_rollout
+    params:
+      num_episodes: 20
+      policy: pretrained_onnx
+
+  - id: verify_phys
+    op: native.verify.physics_rules
+    params:
+      max_tilt_deg: 45.0
+      min_base_z_m: 0.08
+      max_speed_mps: 8.5

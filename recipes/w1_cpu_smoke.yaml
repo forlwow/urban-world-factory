@@ -1,0 +1,34 @@
+# Week 1 pure-CPU end-to-end smoke recipe (zero GPU, zero hardware required)
+name: w1_cpu_smoke
+description: Verify data contracts, Pearl counterfactual intervention, and L4a physics verifier on CPU.
+robot_config: configs/robots/lynx_s10.yaml
+scene_config: configs/scenes/campus_stairs.yaml
+
+steps:
+  - id: mock_sim
+    op: native.mock_s10_episode
+    params:
+      scene_id: mock_campus_stairs
+      num_clean: 3
+      inject_faults:
+        - capsize
+        - penetration
+        - speed_spike
+      num_steps: 40
+      fps: 20.0
+
+  - id: pearl_cf
+    op: native.augment.pearl_cf
+    params:
+      interventions:
+        - evasive_left_turn
+        - emergency_brake
+      lateral_shift_m: 0.65
+      keep_factual: true
+
+  - id: verify_phys
+    op: native.verify.physics_rules
+    params:
+      max_tilt_deg: 45.0
+      min_base_z_m: 0.08
+      max_speed_mps: 8.5

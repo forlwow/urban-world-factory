@@ -1,0 +1,3 @@
+# Small edits to third-party libraries are stored as git patches under:
+#   third_party/patches/<lib_name>/001_<description>.patch
+# Generate via: python scripts/snapshot_patch.py <lib_name> <label>

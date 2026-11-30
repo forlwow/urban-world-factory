@@ -1,0 +1,14 @@
+scene_id: campus_stairs_01
+description: First campus micro-terrain sidewalk with stairs, curbs, and ramp
+world_frame: world_enu
+bounds_xyz_min: [-25.0, -25.0, -2.0]
+bounds_xyz_max: [25.0, 25.0, 12.0]
+spawn_poses:
+  - xyz: [0.0, 0.0, 0.45]
+    yaw_deg: 0.0
+friction_priors:
+  concrete: 0.85
+  brick: 0.78
+  stairs: 0.82
+  grass: 0.55
+  wet_tile: 0.35

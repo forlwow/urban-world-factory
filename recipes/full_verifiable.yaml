@@ -1,0 +1,38 @@
+# Full Verifiable Data Factory recipe (Weeks 5-7, single RTX 4090 sequential relay)
+name: full_verifiable
+description: Complete S10 verifiable data factory with Fixer, Pearl CF, L4a physics, and L4b Qwen-VL batch.
+robot_config: configs/robots/lynx_s10.yaml
+scene_config: configs/scenes/campus_stairs.yaml
+
+steps:
+  - id: ingest
+    op: deeprobotics_s10.rosbag_ingest
+
+  - id: recon
+    op: gs2d.reconstruct
+
+  - id: sim
+    op: deeprobotics_s10.isaac_rollout
+    params:
+      num_episodes: 50
+      dynamic_pedestrians: true
+
+  - id: pearl_cf
+    op: native.augment.pearl_cf
+    params:
+      interventions: [evasive_left_turn, emergency_brake]
+
+  - id: fixer
+    op: nvidia_fixer.repair
+    params:
+      batch_size: 4
+
+  - id: verify_phys
+    op: native.verify.physics_rules
+
+  - id: verify_vlm
+    op: qwen_vl.verify_batch
+    inputs_from: [fixer]
+    params:
+      model_id: Qwen/Qwen2.5-VL-7B-Instruct
+      offline_batch_mode: true

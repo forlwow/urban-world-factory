@@ -1,0 +1,70 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local environment secrets
+.env
+.env.local
+
+# ==============================================================================
+# HARD RULE 1: Never commit large data, 3D assets, videos, or model weights!
+# All runtime outputs MUST live under $WM_DATA_ROOT (outside Git).
+# ==============================================================================
+data/
+runs/
+outputs/
+*.h5
+*.hdf5
+*.mcap
+*.bag
+*.db3
+*.ply
+*.splat
+*.usd
+*.usda
+*.usdc
+*.usdz
+*.obj
+*.stl
+*.glb
+*.gltf
+*.pcd
+*.las
+*.laz
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.gif
+*.onnx
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.tar.gz
+*.zip
+
+# ==============================================================================
+# HARD RULE 2: Cloned third-party source repos stay out of Git.
+# Only third_party/manifest.yaml and third_party/patches/**/*.patch are tracked.
+# ==============================================================================
+third_party/repos/*
+!third_party/repos/.gitkeep

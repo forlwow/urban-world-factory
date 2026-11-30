@@ -1,0 +1,95 @@
+# Official kinematic & sensor config for DEEP Robotics Lynx S10 Pro (16-DoF wheeled quadruped)
+# Joint & LiDAR/IMU link names verified against DeepRoboticsLab/deep_robotics_model/S10/urdf/S10.urdf
+
+robot_model: deeprobotics_lynx_s10_pro
+base_link: base_link
+nominal_mass_kg: 21.0
+nominal_standing_height_m: 0.40
+max_speed_mps: 8.0
+max_stair_height_m: 0.20
+
+official_assets:
+  urdf: third_party/repos/deep_robotics_model/S10/urdf/S10.urdf
+  usd: third_party/repos/deep_robotics_model/S10/usd/S10.usd
+  mjcf: third_party/repos/deep_robotics_model/S10/mjcf/
+  pretrained_policy_onnx: third_party/repos/sdk_deploy/src/S10_sdk_deploy/policy/policy.onnx
+  isaac_lab_task_id: Rough-Deeprobotics-S10-v0
+
+joints:
+  leg_joints:
+    - fl_hipx_joint
+    - fl_hipy_joint
+    - fl_knee_joint
+    - fr_hipx_joint
+    - fr_hipy_joint
+    - fr_knee_joint
+    - hl_hipx_joint
+    - hl_hipy_joint
+    - hl_knee_joint
+    - hr_hipx_joint
+    - hr_hipy_joint
+    - hr_knee_joint
+  wheel_joints:
+    - fl_wheel_joint
+    - fr_wheel_joint
+    - hl_wheel_joint
+    - hr_wheel_joint
+
+fixed_sensors:
+  imu:
+    link: imu_link
+    parent: base_link
+    xyz: [0.0075, -0.0373, 0.0556]
+    rpy: [1.57, 1.57, 0.0]
+  front_lidar:
+    link: front_lidar_link
+    parent: base_link
+    xyz: [0.22341, 0.0, -0.0001]
+    rpy: [0.0, 0.0, 0.0]
+    ros2_topic: /s10/lidar_front/points
+  back_lidar:
+    link: back_lidar_link
+    parent: base_link
+    xyz: [-0.22341, 0.0, -0.0001]
+    rpy: [0.0, 0.0, 3.14159]
+    ros2_topic: /s10/lidar_back/points
+
+# NOTE: Official S10.urdf does not declare camera links; replace nominal extrinsics
+# once camera-to-LiDAR calibration is exported from the lab S10 unit.
+cameras:
+  calibrated: false
+  processing_mode: undistort_to_pinhole
+  preserve_raw_intrinsics: true
+  mounts:
+    front:
+      parent: base_link
+      xyz: [0.27, 0.0, 0.04]
+      rpy: [0.0, 0.0, 0.0]
+      raw_model: fisheye_equidistant
+      target_pinhole_wh: [960, 540]
+      target_hfov_deg: 100.0
+      ros2_topic: /s10/camera_front/image_raw
+    back:
+      parent: base_link
+      xyz: [-0.27, 0.0, 0.04]
+      rpy: [0.0, 0.0, 3.14159]
+      raw_model: fisheye_equidistant
+      target_pinhole_wh: [960, 540]
+      target_hfov_deg: 100.0
+      ros2_topic: /s10/camera_back/image_raw
+    left:
+      parent: base_link
+      xyz: [0.0, 0.16, 0.04]
+      rpy: [0.0, 0.0, 1.5708]
+      raw_model: fisheye_equidistant
+      target_pinhole_wh: [960, 540]
+      target_hfov_deg: 100.0
+      ros2_topic: /s10/camera_left/image_raw
+    right:
+      parent: base_link
+      xyz: [0.0, -0.16, 0.04]
+      rpy: [0.0, 0.0, -1.5708]
+      raw_model: fisheye_equidistant
+      target_pinhole_wh: [960, 540]
+      target_hfov_deg: 100.0
+      ros2_topic: /s10/camera_right/image_raw

@@ -1,0 +1,66 @@
+# Single source of truth for external third-party repositories.
+# Source checkouts live in third_party/repos/<name>/ (git-ignored).
+# Small edits MUST be exported as patches in third_party/patches/<name>/*.patch
+# via: python scripts/snapshot_patch.py <name> <patch_label>
+# Large ongoing forks: point `url` to your personal fork (e.g. forlwow/<repo>).
+
+repositories:
+  deep_robotics_model:
+    url: https://github.com/DeepRoboticsLab/deep_robotics_model.git
+    ref: main
+    tier: 1_no_edit
+    integration: deeprobotics_s10
+    description: Official DEEP Robotics Lynx S10 URDF, MJCF, and USD models.
+
+  rl_training:
+    url: https://github.com/DeepRoboticsLab/rl_training.git
+    ref: main
+    recursive: true
+    tier: 1_ext_only
+    integration: deeprobotics_s10
+    description: Official Isaac Lab 2.3.2 locomotion repo (Rough-Deeprobotics-S10-v0).
+
+  sdk_deploy:
+    url: https://github.com/DeepRoboticsLab/sdk_deploy.git
+    ref: main
+    tier: 1_no_edit
+    integration: deeprobotics_s10
+    description: Official S10_sdk_deploy containing pretrained policy.onnx and MuJoCo ROS2 sim.
+
+  lightning_lm:
+    url: https://github.com/DeepRoboticsLab/lightning-lm-deep-robotics.git
+    ref: main
+    tier: 1_no_edit
+    integration: deeprobotics_s10
+    description: Dual-LiDAR SLAM & localization for metric pose reconstruction.
+
+  gs2d:
+    url: https://github.com/hbb1/2d-gaussian-splatting.git
+    ref: main
+    recursive: true
+    tier: 2_patchable
+    integration: gs2d
+    description: 2D Gaussian Splatting for geometry-accurate micro-terrain collision mesh.
+
+  pgsr:
+    url: https://github.com/zju3dv/PGSR.git
+    ref: main
+    recursive: true
+    tier: 2_patchable
+    integration: pgsr
+    description: Planar-based Gaussian Splatting Reconstruction (A/B peer of gs2d).
+
+  nvidia_fixer:
+    url: https://github.com/nv-tlabs/Fixer.git
+    ref: main
+    tier: 2_patchable
+    integration: nvidia_fixer
+    description: NVIDIA single-step diffusion view artifact repair (~4.6GB VRAM).
+
+  omnire:
+    url: https://github.com/ziyc/drivestudio.git
+    ref: main
+    recursive: true
+    tier: 2_patchable
+    integration: omnire
+    description: Cross-layer OmniRe dynamic urban 4DGS reconstruction & simulation.

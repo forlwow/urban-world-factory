@@ -1,0 +1,28 @@
+# Single RTX 4090 (24GB) safe defaults per third-party integration
+integrations:
+  deeprobotics_s10:
+    isaac_sim_version: "5.1.0"
+    isaac_lab_version: "2.3.2"
+    num_envs_rollout: 4
+    num_envs_rl_train_single_4090: 1024
+    render_wh: [640, 480]
+  gs2d:
+    max_gaussians: 1500000
+    iterations: 30000
+    extract_collision_mesh: true
+    voxel_size_m: 0.02
+  pgsr:
+    iterations: 30000
+    extract_collision_mesh: true
+  nvidia_fixer:
+    batch_size: 4
+    precision: bf16
+    expected_peak_vram_gb: 4.6
+  qwen_vl:
+    model_id: Qwen/Qwen2.5-VL-7B-Instruct
+    quantization: awq
+    offline_batch_mode: true
+    max_frames_per_episode: 16
+  omnire:
+    clip_length_frames: 80
+    include_smpl_humans: true
