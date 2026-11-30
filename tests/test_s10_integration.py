@@ -12,6 +12,7 @@ from wf.core.artifacts import ArtifactKind, SceneGraphContract
 from wf.core.registry import ExecutionContext, discover_all_ops
 from wf.core.storage import DataRootManager
 from wf.integrations.deeprobotics_s10.ext.s10_campus_cfg import (
+    GAIT_MODE_CODES,
     POLICY_JOINT_ORDER,
     POLICY_OBS_DIM,
     POLICY_TO_ROBOT_IDX,
@@ -24,6 +25,7 @@ from wf.integrations.deeprobotics_s10.ext.s10_campus_cfg import (
     hfov_to_vfov_deg,
     load_s10_sensor_config,
     mount_rpy_to_mujoco_cam_quat_wxyz,
+    resolve_gait_policy_path,
     rpy_to_quat_wxyz,
     rpy_to_rotmat,
     sample_command_at_time,
@@ -152,10 +154,61 @@ def test_builtin_terrain_scene_op_emits_valid_scene_asset(tmp_path: Path) -> Non
 
 
 def test_rollout_plan_and_command_profiles() -> None:
-    plan = S10RolloutPlan.from_params({"num_episodes": 2, "render_wh": [320, 240], "fps": 10.0})
+    plan = S10RolloutPlan.from_params(
+        {"num_episodes": 2, "render_wh": [320, 240], "fps": 10.0, "gait_mode": "stair"}
+    )
     assert plan.num_episodes == 2
     assert plan.render_wh == (320, 240)
+    assert plan.gait_mode == "stair"
     cmd0 = sample_command_at_time("stairs_climb", 0.1)
     cmd1 = sample_command_at_time("stairs_climb", 2.0)
     np.testing.assert_allclose(cmd0, [0.0, 0.0, 0.0])
     assert cmd1[0] > 1.0
+
+    with pytest.raises(ValueError, match="Unsupported gait_mode"):
+        S10RolloutPlan.from_params({"gait_mode": "fly"})
+
+
+def test_lynx_s10_yaml_aligns_with_real_hardware_ros2_and_gaits() -> None:
+    cfg = load_s10_sensor_config(REPO_ROOT / "configs/robots/lynx_s10.yaml")
+    assert cfg["ros2"]["distro"] == "jazzy"
+    assert cfg["ros2"]["topics"]["imu"] == "/IMU"
+    assert cfg["ros2"]["topics"]["lidar_points"] == "/LIDAR/POINTS"
+    assert cfg["ros2"]["topics"]["gait_cmd"] == "/GAIT"
+    assert cfg["safety_envelope_m"]["length"] == pytest.approx(1.05)
+    assert cfg["safety_envelope_m"]["width"] == pytest.approx(0.60)
+    assert cfg["gaits"]["basic"]["nav_code"] == GAIT_MODE_CODES["basic"]["nav"]
+    assert cfg["gaits"]["stair"]["nav_code"] == GAIT_MODE_CODES["stair"]["nav"]
+
+
+def test_dual_gait_policy_resolution_and_fallback(tmp_path: Path) -> None:
+    weights_dir = tmp_path / "00_weights"
+    weights_dir.mkdir(parents=True)
+    basic_onnx = weights_dir / "s10_policy.onnx"
+    basic_onnx.write_bytes(b"fake_basic")
+
+    cfg = load_s10_sensor_config(REPO_ROOT / "configs/robots/lynx_s10.yaml")
+
+    # 1. Basic mode resolves basic policy
+    plan_basic = S10RolloutPlan.from_params({"gait_mode": "basic"})
+    p_basic, label_basic = resolve_gait_policy_path(plan_basic, cfg, weights_dir, tmp_path)
+    assert p_basic == basic_onnx
+    assert label_basic == "basic"
+
+    # 2. Stair mode without stair weights falls back to basic when strict_gait_policy=False
+    plan_stair_fb = S10RolloutPlan.from_params({"gait_mode": "stair", "strict_gait_policy": False})
+    p_fb, label_fb = resolve_gait_policy_path(plan_stair_fb, cfg, weights_dir, tmp_path)
+    assert p_fb == basic_onnx
+    assert label_fb == "basic_fallback"
+
+    # 3. Stair mode with strict_gait_policy=True raises FileNotFoundError when stair weights absent
+    plan_stair_strict = S10RolloutPlan.from_params({"gait_mode": "stair", "strict_gait_policy": True})
+    with pytest.raises(FileNotFoundError, match="Dedicated stair-gait policy not found"):
+        resolve_gait_policy_path(plan_stair_strict, cfg, weights_dir, tmp_path)
+
+    # 4. Dedicated stair weights resolve cleanly to 'stair'
+    stair_onnx = weights_dir / "s10_policy_stair.onnx"
+    stair_onnx.write_bytes(b"fake_stair")
+    p_stair, label_stair = resolve_gait_policy_path(plan_stair_strict, cfg, weights_dir, tmp_path)
+    assert p_stair == stair_onnx
+    assert label_stair == "stair"

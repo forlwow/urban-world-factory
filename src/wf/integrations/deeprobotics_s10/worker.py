@@ -25,6 +25,7 @@ from wf.core.artifacts import (
 )
 from wf.core.storage import DataRootManager, write_episode_dir, write_json
 from wf.integrations.deeprobotics_s10.ext.s10_campus_cfg import (
+    GAIT_MODE_CODES,
     POLICY_DECIMATION,
     POLICY_JOINT_ORDER,
     POLICY_TO_ROBOT_IDX,
@@ -41,6 +42,7 @@ from wf.integrations.deeprobotics_s10.ext.s10_campus_cfg import (
     hfov_to_vfov_deg,
     load_s10_sensor_config,
     mount_rpy_to_mujoco_cam_quat_wxyz,
+    resolve_gait_policy_path,
     rpy_to_rotmat,
     sample_command_at_time,
 )
@@ -64,30 +66,23 @@ def _resolve_path(path_str: str | None, fallback_rel: str) -> Path:
     return (REPO_ROOT / fallback_rel).resolve()
 
 
-def _resolve_policy_onnx(
+def _resolve_gait_policy(
     plan: S10RolloutPlan,
     robot_cfg: dict[str, Any],
     data_root: DataRootManager,
-) -> Path:
-    candidates: list[Path] = []
-    if plan.policy_path:
-        candidates.append(_resolve_path(plan.policy_path, ""))
-    candidates.append(data_root.weights_dir / "s10_policy.onnx")
-    official_rel = robot_cfg.get("official_assets", {}).get(
-        "pretrained_policy_onnx",
-        "third_party/repos/sdk_deploy/src/S10_sdk_deploy/policy/policy.onnx",
+) -> tuple[Path, str]:
+    path, resolved_label = resolve_gait_policy_path(
+        plan=plan,
+        robot_cfg=robot_cfg,
+        weights_dir=data_root.weights_dir,
+        repo_root=REPO_ROOT,
     )
-    candidates.append((REPO_ROOT / official_rel).resolve())
-
-    for cand in candidates:
-        if cand.is_file():
-            return cand
-    tried = "\n  - ".join(str(c) for c in candidates)
-    raise FileNotFoundError(
-        "Could not locate S10 pretrained policy.onnx. Tried:\n"
-        f"  - {tried}\n"
-        "Run: python scripts/setup_third_party.py sdk_deploy"
-    )
+    if resolved_label == "basic_fallback":
+        print(
+            f"[WARN] gait_mode='stair' requested, but no dedicated stair checkpoint found; "
+            f"falling back to basic policy ({path.name})."
+        )
+    return path, resolved_label
 
 
 def _quat_wxyz_to_rotmat_and_yaw(q: np.ndarray) -> tuple[np.ndarray, float]:
@@ -463,10 +458,16 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
     scene_graph = json.loads((scene_dir / "scene_graph.json").read_text(encoding="utf-8"))
     scene_id = str(scene_graph.get("scene_id", scene_rec.artifact_id))
 
-    onnx_path = _resolve_policy_onnx(plan, robot_cfg, data_root)
+    onnx_path, resolved_gait = _resolve_gait_policy(plan, robot_cfg, data_root)
+    if onnx_path.suffix != ".onnx":
+        raise ValueError(
+            f"MuJoCo rollout requires an ONNX policy, got '{onnx_path}'. "
+            "Export with rl_training/scripts/tools/export_onnx_fast.py or set policy_path to .onnx."
+        )
     sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     in_name = sess.get_inputs()[0].name
     out_name = sess.get_outputs()[0].name
+    gait_nav_code = GAIT_MODE_CODES[plan.gait_mode]["nav"]
 
     model, preset, spawn_xyz, spawn_yaw = _load_mujoco_s10_model(
         scene_graph, robot_cfg, plan.render_wh
@@ -690,6 +691,9 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                     "sim_backend": "mujoco",
                     "terrain_preset": preset,
                     "command_profile": profile,
+                    "gait_mode": plan.gait_mode,
+                    "gait_nav_code": gait_nav_code,
+                    "resolved_gait_policy": resolved_gait,
                     "policy_onnx": str(onnx_path.name),
                     "cameras_rendered": renderer is not None,
                     "render_wh": list(plan.render_wh),
@@ -720,6 +724,9 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                 "scene_id": scene_id,
                 "sim_backend": "mujoco",
                 "terrain_preset": preset,
+                "gait_mode": plan.gait_mode,
+                "gait_nav_code": gait_nav_code,
+                "resolved_gait_policy": resolved_gait,
                 "num_episodes": len(episode_ids),
                 "episode_ids": episode_ids,
                 "cameras_rendered": renderer is not None,
@@ -786,26 +793,30 @@ def _run_isaac_rollout(req: dict[str, Any]) -> None:
         )
         env = ManagerBasedRLEnv(cfg=env_cfg)
 
-        # Load policy (pretrained_onnx default, or RSL-RL TorchScript checkpoint)
+        # Load policy (routes basic vs stair gait checkpoint; supports .onnx or .pt)
         onnx_sess = None
         onnx_in_name = ""
         onnx_out_name = ""
         torch_policy = None
+        gait_nav_code = GAIT_MODE_CODES[plan.gait_mode]["nav"]
         if plan.policy_mode == "pretrained_onnx":
-            import onnxruntime as ort
-
-            onnx_path = _resolve_policy_onnx(plan, robot_cfg, data_root)
-            onnx_sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-            onnx_in_name = onnx_sess.get_inputs()[0].name
-            onnx_out_name = onnx_sess.get_outputs()[0].name
-            policy_label = str(onnx_path.name)
+            ckpt_path, resolved_gait = _resolve_gait_policy(plan, robot_cfg, data_root)
         else:
             ckpt_path = _resolve_path(plan.policy_path, "")
             if not ckpt_path.is_file():
                 raise FileNotFoundError(f"RSL-RL policy checkpoint not found: {ckpt_path}")
+            resolved_gait = plan.gait_mode
+
+        if ckpt_path.suffix == ".onnx":
+            import onnxruntime as ort
+
+            onnx_sess = ort.InferenceSession(str(ckpt_path), providers=["CPUExecutionProvider"])
+            onnx_in_name = onnx_sess.get_inputs()[0].name
+            onnx_out_name = onnx_sess.get_outputs()[0].name
+        else:
             torch_policy = torch.jit.load(str(ckpt_path), map_location=env.device)
             torch_policy.eval()
-            policy_label = str(ckpt_path.name)
+        policy_label = str(ckpt_path.name)
 
         robot = env.scene["robot"]
         joint_ids, _ = robot.find_joints(list(POLICY_JOINT_ORDER), preserve_order=True)
@@ -978,6 +989,9 @@ def _run_isaac_rollout(req: dict[str, Any]) -> None:
                     "sim_backend": "isaac_lab_2.3.2",
                     "terrain_preset": scene_graph.get("terrain_preset"),
                     "command_profile": profile,
+                    "gait_mode": plan.gait_mode,
+                    "gait_nav_code": gait_nav_code,
+                    "resolved_gait_policy": resolved_gait,
                     "policy": policy_label,
                     "render_wh": list(plan.render_wh),
                 },
@@ -1003,6 +1017,9 @@ def _run_isaac_rollout(req: dict[str, Any]) -> None:
                     "scene_id": scene_id,
                     "sim_backend": "isaac_lab_2.3.2",
                     "terrain_preset": scene_graph.get("terrain_preset"),
+                    "gait_mode": plan.gait_mode,
+                    "gait_nav_code": gait_nav_code,
+                    "resolved_gait_policy": resolved_gait,
                     "num_episodes": len(episode_ids),
                     "episode_ids": episode_ids,
                 },

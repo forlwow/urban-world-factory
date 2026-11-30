@@ -29,6 +29,7 @@ steps:
       enable_lidars: true
       lidar_channels: 16
       lidar_horizontal_rays: 60
+      gait_mode: basic
       policy: pretrained_onnx
       heading_hold_kp: 1.5
       command_profiles:

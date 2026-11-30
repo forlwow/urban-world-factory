@@ -3,10 +3,54 @@
 
 robot_model: deeprobotics_lynx_s10_pro
 base_link: base_link
-nominal_mass_kg: 21.0
+nominal_mass_kg: 19.5
 nominal_standing_height_m: 0.40
-max_speed_mps: 8.0
+max_speed_mps: 5.0
 max_stair_height_m: 0.20
+
+# Measured physical collision footprint & nav-mode axis limits (verified on S10 Pro hardware)
+safety_envelope_m:
+  length: 1.05
+  width: 0.60
+  front: 0.55
+  back: 0.50
+
+nav_cmd_limits:
+  vx_mps: 1.67
+  vy_mps: 0.40
+  wz_radps: 1.00
+
+# Verified ROS 2 Jazzy runtime & topic map on S10 Pro navigation host
+# NOTE: Must run as normal `user` after sourcing ROS 2 Jazzy; NEVER use `su`.
+ros2:
+  distro: jazzy
+  setup_script: /opt/robot/scripts/setup_ros2.sh
+  topics:
+    imu: /IMU
+    lidar_points: /LIDAR/POINTS
+    odom: /ODOM
+    motion_info: /MOTION_INFO
+    gait_cmd: /GAIT
+    motion_state_cmd: /MOTION_STATE
+    nav_cmd: /NAV_CMD
+
+# Dual-gait locomotion routing mirroring real S10 Pro `/GAIT` modes:
+# - `basic` (0x1001/0x3002): open-source sdk_deploy policy.onnx, verified up to 10 cm stairs & ramps.
+# - `stair` (0x1003/0x3003): dedicated high-stepping stair policy (<=20 cm); switch while stationary before stairs.
+gaits:
+  basic:
+    regular_code: "0x1001"
+    nav_code: "0x3002"
+    max_verified_stair_m: 0.10
+    policy_path: third_party/repos/sdk_deploy/src/S10_sdk_deploy/policy/policy.onnx
+    description: Flat & low-curb wheeled cruising (<=10 cm stairs, ramps, agile turning).
+  stair:
+    regular_code: "0x1003"
+    nav_code: "0x3003"
+    max_verified_stair_m: 0.20
+    policy_path: ${WM_DATA_ROOT}/00_weights/s10_policy_stair.onnx
+    fallback_to_basic: true
+    description: High-stepping stair gait (12-20 cm stairs); train via rl_training pyramid_stairs on 4090.
 
 official_assets:
   urdf: third_party/repos/deep_robotics_model/S10/urdf/S10.urdf
@@ -41,18 +85,19 @@ fixed_sensors:
     parent: base_link
     xyz: [0.0075, -0.0373, 0.0556]
     rpy: [1.57, 1.57, 0.0]
+    ros2_topic: /IMU
   front_lidar:
     link: front_lidar_link
     parent: base_link
     xyz: [0.22341, 0.0, -0.0001]
     rpy: [0.0, 0.0, 0.0]
-    ros2_topic: /s10/lidar_front/points
+    ros2_topic: /LIDAR/POINTS
   back_lidar:
     link: back_lidar_link
     parent: base_link
     xyz: [-0.22341, 0.0, -0.0001]
     rpy: [0.0, 0.0, 3.14159]
-    ros2_topic: /s10/lidar_back/points
+    ros2_topic: /LIDAR/POINTS
 
 # NOTE: Official S10.urdf does not declare camera links; replace nominal extrinsics
 # once camera-to-LiDAR calibration is exported from the lab S10 unit.

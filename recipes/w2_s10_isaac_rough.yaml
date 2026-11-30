@@ -27,6 +27,8 @@ steps:
       enable_lidars: true
       lidar_channels: 16
       lidar_horizontal_rays: 90
+      # Dual-gait routing: `basic` (0x3002, <=10cm stairs) or `stair` (0x3003, 12-20cm stairs)
+      gait_mode: basic
       policy: pretrained_onnx
       heading_hold_kp: 1.2
       command_profiles:

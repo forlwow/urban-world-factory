@@ -302,6 +302,15 @@ def sample_command_at_time(profile_name: str, t_sec: float) -> np.ndarray:
     return np.array([last.vx, last.vy, last.wz], dtype=np.float32)
 
 
+SUPPORTED_GAIT_MODES: tuple[str, ...] = ("basic", "stair")
+
+# Real S10 Pro /GAIT hex codes verified against hardware deployment (s10-autonomy)
+GAIT_MODE_CODES: dict[str, dict[str, str]] = {
+    "basic": {"regular": "0x1001", "nav": "0x3002"},
+    "stair": {"regular": "0x1003", "nav": "0x3003"},
+}
+
+
 @dataclass
 class S10RolloutPlan:
     """Normalized parameters shared between Isaac Lab and MuJoCo rollout workers."""
@@ -315,8 +324,11 @@ class S10RolloutPlan:
     lidar_channels: int = 16
     lidar_horizontal_rays: int = 90
     lidar_max_range_m: float = 25.0
+    gait_mode: str = "basic"  # "basic" (<=10cm stairs) | "stair" (12-20cm stairs)
     policy_mode: str = "pretrained_onnx"  # "pretrained_onnx" | "rsl_rl_pt"
     policy_path: str | None = None
+    stair_policy_path: str | None = None
+    strict_gait_policy: bool = False
     command_profiles: list[str] = field(
         default_factory=lambda: ["stairs_climb", "s_curve_avoid", "lateral_and_spin", "stop_and_go"]
     )
@@ -325,6 +337,10 @@ class S10RolloutPlan:
 
     @classmethod
     def from_params(cls, params: dict[str, Any]) -> S10RolloutPlan:
+        gait_mode = str(params.get("gait_mode", "basic")).lower()
+        if gait_mode not in SUPPORTED_GAIT_MODES:
+            valid = ", ".join(SUPPORTED_GAIT_MODES)
+            raise ValueError(f"Unsupported gait_mode '{gait_mode}'. Expected one of: [{valid}]")
         wh = params.get("render_wh", [640, 480])
         profiles = params.get(
             "command_profiles",
@@ -340,12 +356,94 @@ class S10RolloutPlan:
             lidar_channels=int(params.get("lidar_channels", 16)),
             lidar_horizontal_rays=int(params.get("lidar_horizontal_rays", 90)),
             lidar_max_range_m=float(params.get("lidar_max_range_m", 25.0)),
+            gait_mode=gait_mode,
             policy_mode=str(params.get("policy", "pretrained_onnx")),
             policy_path=params.get("policy_path"),
+            stair_policy_path=params.get("stair_policy_path"),
+            strict_gait_policy=bool(params.get("strict_gait_policy", False)),
             command_profiles=[str(p) for p in profiles],
             heading_hold_kp=float(params.get("heading_hold_kp", 0.0)),
             seed=int(params.get("seed", 42)),
         )
+
+
+def resolve_gait_policy_path(
+    plan: S10RolloutPlan,
+    robot_cfg: dict[str, Any],
+    weights_dir: Path,
+    repo_root: Path,
+) -> tuple[Path, str]:
+    """Resolve locomotion policy checkpoint for ``plan.gait_mode`` (``basic`` | ``stair``).
+
+    Returns ``(checkpoint_path, resolved_label)`` where ``resolved_label`` is one of
+    ``"basic"``, ``"stair"``, or ``"basic_fallback"``.
+    """
+    if plan.gait_mode not in SUPPORTED_GAIT_MODES:
+        valid = ", ".join(SUPPORTED_GAIT_MODES)
+        raise ValueError(f"Unsupported gait_mode '{plan.gait_mode}'. Expected one of: [{valid}]")
+
+    def _expand(raw: str | None) -> Path | None:
+        if not raw:
+            return None
+        expanded = raw.replace("${WM_DATA_ROOT}", str(weights_dir.parent))
+        p = Path(expanded).expanduser()
+        if p.is_absolute():
+            return p.resolve()
+        cand = (repo_root / p).resolve()
+        return cand if cand.exists() else p.resolve()
+
+    gaits_cfg = robot_cfg.get("gaits", {})
+    official_rel = robot_cfg.get("official_assets", {}).get(
+        "pretrained_policy_onnx",
+        "third_party/repos/sdk_deploy/src/S10_sdk_deploy/policy/policy.onnx",
+    )
+
+    basic_candidates = [
+        _expand(plan.policy_path) if plan.gait_mode == "basic" else None,
+        weights_dir / "s10_policy_basic.onnx",
+        weights_dir / "s10_policy.onnx",
+        _expand(gaits_cfg.get("basic", {}).get("policy_path")),
+        (repo_root / official_rel).resolve(),
+    ]
+
+    if plan.gait_mode == "stair":
+        stair_candidates = [
+            _expand(plan.stair_policy_path),
+            _expand(plan.policy_path),
+            weights_dir / "s10_policy_stair.onnx",
+            weights_dir / "s10_policy_stair.pt",
+            _expand(gaits_cfg.get("stair", {}).get("policy_path")),
+        ]
+        for cand in stair_candidates:
+            if cand is not None and cand.is_file():
+                return cand, "stair"
+
+        allow_fallback = (
+            not plan.strict_gait_policy
+            and bool(gaits_cfg.get("stair", {}).get("fallback_to_basic", True))
+        )
+        if not allow_fallback:
+            tried = "\n  - ".join(str(c) for c in stair_candidates if c is not None)
+            raise FileNotFoundError(
+                "Dedicated stair-gait policy not found for gait_mode='stair' (strict_gait_policy=True).\n"
+                f"Tried:\n  - {tried}\n"
+                "Train a stair policy on 4090 via rl_training (Rough-Deeprobotics-S10-v0) "
+                "and export to $WM_DATA_ROOT/00_weights/s10_policy_stair.onnx."
+            )
+        for cand in basic_candidates:
+            if cand is not None and cand.is_file():
+                return cand, "basic_fallback"
+
+    for cand in basic_candidates:
+        if cand is not None and cand.is_file():
+            return cand, "basic"
+
+    tried = "\n  - ".join(str(c) for c in basic_candidates if c is not None)
+    raise FileNotFoundError(
+        "Could not locate S10 locomotion policy. Tried:\n"
+        f"  - {tried}\n"
+        "Run: python scripts/setup_third_party.py sdk_deploy"
+    )
 
 
 # =============================================================================
