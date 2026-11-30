@@ -5,7 +5,8 @@
 | 环境名 | 对应集成舱 | Python / 核心依赖 | 单张 4090 (24GB) 显存 |
 | :--- | :--- | :--- | :---: |
 | `core_cpu` | `wf.core` + `wf.native` | Python 3.10–3.12 (`pip install -e ".[dev]"`) | 0 GB（纯 CPU） |
-| `deeprobotics_s10` | `integrations/deeprobotics_s10` | Python 3.11 + Isaac Sim 5.1.0 + Isaac Lab 2.3.2 + RSL-RL 5.0.1 | 8–16 GB |
+| `deeprobotics_s10` | `integrations/deeprobotics_s10` | Python 3.11 + Isaac Sim 5.1.0 + Isaac Lab 2.3.2 + RSL-RL 5.0.1 (`envs/deeprobotics_s10/setup_4090_env.sh`) | 8–16 GB |
+| `deeprobotics_s10_mujoco` | `integrations/deeprobotics_s10` | Python 3.10–3.12 + MuJoCo + ONNX Runtime + EGL (`envs/deeprobotics_s10_mujoco/setup_mujoco_env.sh`) | 0 GB（纯 CPU/EGL） |
 | `gs2d` | `integrations/gs2d` | Python 3.10 + CUDA 11.8/12.1 + 2DGS rasterizer + GLOMAP | 10–18 GB |
 | `pgsr` | `integrations/pgsr` | Python 3.10 + CUDA 11.8/12.1 + PGSR | 12–18 GB |
 | `nvidia_fixer` | `integrations/nvidia_fixer` | Python 3.10/3.11 + Diffusers + `nv-tlabs/Fixer` | **~4.6 GB** |
@@ -18,6 +19,7 @@
 
 ```bash
 export WF_ENV_CMD_DEEPROBOTICS_S10="conda run --no-capture-output -n isaac_s10 python"
+export WF_ENV_CMD_DEEPROBOTICS_S10_MUJOCO="/path/to/.venv_s10_mujoco/bin/python"
 export WF_ENV_CMD_GS2D="conda run --no-capture-output -n gs2d python"
 export WF_ENV_CMD_NVIDIA_FIXER="conda run --no-capture-output -n fixer python"
 export WF_ENV_CMD_QWEN_VL="conda run --no-capture-output -n qwen_vl python"

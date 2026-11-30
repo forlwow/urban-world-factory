@@ -50,6 +50,9 @@ jobs:
           wf init-data-root
           wf list-ops
           wf validate recipes/w1_cpu_smoke.yaml
+          wf validate recipes/w2_s10_isaac_rough.yaml
+          wf validate recipes/w2_s10_mujoco_cpu.yaml
+          wf validate recipes/w2_s10_mujoco_track.yaml
           wf validate recipes/mvp_s10_static.yaml
           wf validate recipes/full_verifiable.yaml
           wf validate recipes/benchmarks/cmp_reconstruct.yaml

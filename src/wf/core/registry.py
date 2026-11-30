@@ -53,6 +53,8 @@ class ExecutionContext:
     git_commit: str = "unknown"
     config_hash: str = ""
     dry_run: bool = False
+    robot_config: str | None = None
+    scene_config: str | None = None
 
 
 class BaseOperator(ABC):
@@ -115,6 +117,8 @@ class SubprocessIntegrationOperator(BaseOperator):
             "run_dir": str(ctx.run_dir),
             "config_hash": ctx.config_hash,
             "git_commit": ctx.git_commit,
+            "robot_config": ctx.robot_config,
+            "scene_config": ctx.scene_config,
             "params": ctx.params,
             "inputs": {k.value: str(v.path) for k, v in inputs.items()},
             "response_path": str(response_path),

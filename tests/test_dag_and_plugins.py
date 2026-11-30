@@ -15,6 +15,7 @@ def test_discover_all_ops_is_cpu_safe() -> None:
     names = {s.name for s in reg.list_specs()}
     expected = {
         "native.mock_s10_episode",
+        "native.scene.builtin_terrain",
         "native.augment.pearl_cf",
         "native.verify.physics_rules",
         "deeprobotics_s10.rosbag_ingest",
@@ -34,6 +35,9 @@ def test_discover_all_ops_is_cpu_safe() -> None:
     "relpath",
     [
         "recipes/w1_cpu_smoke.yaml",
+        "recipes/w2_s10_isaac_rough.yaml",
+        "recipes/w2_s10_mujoco_cpu.yaml",
+        "recipes/w2_s10_mujoco_track.yaml",
         "recipes/mvp_s10_static.yaml",
         "recipes/full_verifiable.yaml",
         "recipes/benchmarks/cmp_reconstruct.yaml",

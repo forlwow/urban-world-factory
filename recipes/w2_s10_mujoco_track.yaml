@@ -1,0 +1,36 @@
+# Week 2 official competition obstacle-track recipe (MuJoCo + official S10_track.xml + policy.onnx)
+# Uses the 2,185-mesh multi-level obstacle course shipped inside DeepRoboticsLab/sdk_deploy.
+name: w2_s10_mujoco_track
+description: Official S10_track.xml multi-level ramp/platform rollout using official policy.onnx + L4a QA.
+robot_config: configs/robots/lynx_s10.yaml
+scene_config: configs/scenes/campus_stairs.yaml
+
+steps:
+  - id: scene
+    op: native.scene.builtin_terrain
+    params:
+      scene_id: w2_official_s10_track
+      terrain_preset: mujoco_track
+
+  - id: sim
+    op: deeprobotics_s10.mujoco_rollout
+    params:
+      num_episodes: 1
+      episode_duration_s: 8.0
+      fps: 10.0
+      render_wh: [320, 240]
+      enable_cameras: true
+      enable_lidars: true
+      lidar_channels: 16
+      lidar_horizontal_rays: 60
+      policy: pretrained_onnx
+      heading_hold_kp: 1.5
+      command_profiles:
+        - stairs_climb
+
+  - id: verify_phys
+    op: native.verify.physics_rules
+    params:
+      max_tilt_deg: 45.0
+      min_base_z_m: 0.08
+      max_speed_mps: 8.5

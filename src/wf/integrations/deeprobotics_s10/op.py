@@ -48,7 +48,7 @@ class S10MujocoRolloutOp(SubprocessIntegrationOperator):
         env_name="deeprobotics_s10_mujoco",
         consumes=[ArtifactKind.SCENE_ASSET],
         produces=[ArtifactKind.ROLLOUT_EPISODE],
-        max_vram_gb=8.0,
-        description="Lightweight MuJoCo + S10 policy.onnx rollout for fast A/B simulation debugging.",
+        max_vram_gb=0.0,
+        description="Lightweight MuJoCo + official S10 policy.onnx rollout (CPU/EGL capable, 4 cams + dual LiDAR).",
     )
     worker_module = "wf.integrations.deeprobotics_s10.worker"
