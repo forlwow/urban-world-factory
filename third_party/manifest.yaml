@@ -36,7 +36,7 @@ repositories:
 
   gs2d:
     url: https://github.com/hbb1/2d-gaussian-splatting.git
-    ref: main
+    ref: f3e3b9fa67bbd1c75e05167ff37391d8dab2a678
     recursive: true
     tier: 2_patchable
     integration: gs2d

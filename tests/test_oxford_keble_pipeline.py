@@ -20,6 +20,7 @@ from wf.integrations.deeprobotics_s10.ext.s10_campus_cfg import (
 )
 from wf.integrations.gs2d.ground import load_ground_height
 from wf.integrations.gs2d.replay import _compare_background
+from wf.integrations.gs2d.tls_depth import project_tls_depth, summarize_render_depth
 from wf.integrations.gs2d.worker import (
     build_s10_low_altitude_audit_poses,
     compute_tls_vs_cloud_elevation_metrics,
@@ -215,6 +216,37 @@ def test_courtyard_profile_and_plan_export_fg_depth() -> None:
 
     plan = S10RolloutPlan.from_params({"export_fg_depth": True})
     assert plan.export_fg_depth is True
+
+
+def test_project_tls_depth_preserves_measured_surfaces_and_unknown_rays() -> None:
+    fov = math.pi / 2
+    u, v = np.meshgrid(np.arange(2, 11), np.arange(2, 11))
+    z = np.where(u < 7, 2.0, 5.0)
+    rays = np.stack([(u + 0.5 - 8) / 8, (v + 0.5 - 8) / 8, np.ones_like(z)], axis=-1)
+    depth_points = (rays * z[..., None]).reshape(-1, 3)
+    # A background return sharing a pixel and an isolated hit outside the measured surface.
+    depth_points = np.vstack([depth_points, depth_points[0] * 2, [1.625, 1.625, 2.0]])
+    c2w = np.eye(4)
+    c2w[:3, :3] = [[0, 0, 1], [1, 0, 0], [0, 1, 0]]
+    c2w[:3, 3] = [10, 8, 4]
+    world = depth_points @ c2w[:3, :3].T + c2w[:3, 3]
+    depth = project_tls_depth(world.astype(np.float32), c2w, 16, 16, fov, fov)
+
+    assert depth[2, 2] == depth[5, 6] == 2.0
+    assert depth[5, 7] == 5.0
+    assert np.isnan(depth[14, 14])
+    assert np.isnan(depth[0, 0])
+
+
+def test_tls_depth_audit_distinguishes_floaters_from_missing_surfaces() -> None:
+    reference = np.array([[3.0, 2.0, np.nan, 4.0]])
+    rendered = np.array([[0.24, 2.0, 0.21, 4.0]])
+    alpha = np.array([[1.0, 0.95, 0.99, 0.1]])
+    summary = summarize_render_depth(reference, rendered, alpha)
+    assert summary["tls_rays"] == 3
+    assert summary["missing_2dgs_rays"] == 1
+    assert summary["early_2dgs_rays_gt_0p10m"] == 1
+    assert summary["signed_median_m"] == pytest.approx(-1.38)
 
 
 def test_audit_samples_tls_slope_with_legacy_zero_height_waypoints(tmp_path: Path) -> None:

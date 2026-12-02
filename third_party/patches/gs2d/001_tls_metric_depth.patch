@@ -1,0 +1,52 @@
+diff --git a/gaussian_renderer/__init__.py b/gaussian_renderer/__init__.py
+index 3b21780..1f256f7 100644
+--- a/gaussian_renderer/__init__.py
++++ b/gaussian_renderer/__init__.py
+@@ -128,7 +128,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor,
+ 
+     # get expected depth map
+     render_depth_expected = allmap[0:1]
+-    render_depth_expected = (render_depth_expected / render_alpha)
++    render_depth_expected = render_depth_expected / render_alpha.clamp_min(1e-6)
+     render_depth_expected = torch.nan_to_num(render_depth_expected, 0, 0)
+     
+     # get depth distortion map
+diff --git a/train.py b/train.py
+index 26631b8..64dbce2 100644
+--- a/train.py
++++ b/train.py
+@@ -41,6 +41,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
+     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
+ 
++    tls_depth = None
++    tls_config = os.environ.get("WF_GS2D_TLS_SUPERVISION")
++    if tls_config:
++        from wf.integrations.gs2d.tls_depth import TLSDepthSupervision
++
++        tls_depth = TLSDepthSupervision(tls_config, scene.getTrainCameras())
++
+     iter_start = torch.cuda.Event(enable_timing = True)
+     iter_end = torch.cuda.Event(enable_timing = True)
+ 
+@@ -66,6 +73,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+             viewpoint_stack = scene.getTrainCameras().copy()
+         viewpoint_cam = viewpoint_stack.pop(randint(0, len(viewpoint_stack)-1))
+         
++        tls_route_loss = 0.0
++        if tls_depth is not None:
++            tls_route_loss = tls_depth.route_backward(iteration, render, gaussians, pipe, background)
+         render_pkg = render(viewpoint_cam, gaussians, pipe, background)
+         image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
+         
+@@ -86,6 +96,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+ 
+         # loss
+         total_loss = loss + dist_loss + normal_loss
++        if tls_depth is not None:
++            total_loss = total_loss + tls_depth.photo_penalty(
++                viewpoint_cam, render_pkg, iteration, tls_route_loss
++            )
+         
+         total_loss.backward()
+ 

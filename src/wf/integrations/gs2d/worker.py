@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -224,6 +225,35 @@ def compute_tls_vs_cloud_elevation_metrics(
 # 2DGS GPU Rendering Helpers (invoked inside envs/gs2d on RTX 4090)
 # =============================================================================
 
+def make_gs2d_camera(
+    camera_type: Any,
+    c2w: np.ndarray,
+    width: int,
+    height: int,
+    fx: float,
+    fy: float,
+) -> Any:
+    """Build the upstream centered-pinhole camera from a metric OpenCV pose."""
+    import torch
+
+    fovx = 2.0 * math.atan(0.5 * width / fx)
+    fovy = 2.0 * math.atan(0.5 * height / fy)
+    znear, zfar = 0.05, 100.0
+    projection = torch.tensor(
+        [
+            [2.0 * fx / width, 0.0, 0.0, 0.0],
+            [0.0, 2.0 * fy / height, 0.0, 0.0],
+            [0.0, 0.0, zfar / (zfar - znear), -(zfar * znear) / (zfar - znear)],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    w2c = np.linalg.inv(np.asarray(c2w, dtype=np.float64))
+    w2c_t = torch.tensor(w2c.T, dtype=torch.float32, device="cuda")
+    return camera_type(width, height, fovy, fovx, znear, zfar, w2c_t, w2c_t @ projection.T)
+
+
 def _render_gs2d_views(
     gs2d_repo: Path,
     model_dir: Path,
@@ -255,35 +285,14 @@ def _render_gs2d_views(
     pipe = _PipeCfg()
     pipe.depth_ratio = depth_ratio
 
-    w = int(round(intrinsics["width"]))
-    h = int(round(intrinsics["height"]))
-    fx = float(intrinsics["fx"])
-    fy = float(intrinsics["fy"])
-    fovx = 2.0 * math.atan(0.5 * w / max(fx, 1e-6))
-    fovy = 2.0 * math.atan(0.5 * h / max(fy, 1e-6))
-    znear, zfar = 0.05, 100.0
-
-    def _proj_mat() -> torch.Tensor:
-        th = math.tan(fovy * 0.5)
-        tw = math.tan(fovx * 0.5)
-        p = torch.zeros((4, 4), dtype=torch.float32, device="cuda")
-        p[0, 0] = 1.0 / tw
-        p[1, 1] = 1.0 / th
-        p[2, 2] = zfar / (zfar - znear)
-        p[2, 3] = -(zfar * znear) / (zfar - znear)
-        p[3, 2] = 1.0
-        return p
-
-    proj = _proj_mat()
+    w, h = round(intrinsics["width"]), round(intrinsics["height"])
+    fx, fy = intrinsics["fx"], intrinsics["fy"]
     rgbs: list[np.ndarray] = []
     depths: list[np.ndarray] = []
     alphas: list[np.ndarray] = []
     with torch.no_grad():
         for c2w in poses_c2w:
-            w2c = np.linalg.inv(np.asarray(c2w, dtype=np.float64))
-            w2c_t = torch.tensor(w2c.T, dtype=torch.float32, device="cuda")
-            full_proj = w2c_t @ proj.T
-            cam = MiniCam(w, h, fovy, fovx, znear, zfar, w2c_t, full_proj)
+            cam = make_gs2d_camera(MiniCam, c2w, w, h, fx, fy)
             out = gs2d_render(cam, gaussians, pipe, bg)
             rgb = (out["render"].clamp(0.0, 1.0).permute(1, 2, 0).cpu().numpy() * 255.0).astype(np.uint8)
             if "surf_depth" not in out or "rend_alpha" not in out:
@@ -356,6 +365,7 @@ def write_low_altitude_audit(
     output_dir: Path,
     camera_height_m: float = 0.45,
     step_m: float = 1.5,
+    depth_report_path: Path | None = None,
 ) -> int:
     """Render route previews at a fixed height above the TLS terrain."""
     from imageio.v2 import imwrite
@@ -371,13 +381,31 @@ def write_low_altitude_audit(
     if not poses:
         raise ValueError("No route preview positions were on the TLS heightfield")
     intrinsics = {"width": 640.0, "height": 480.0, "fx": 360.0, "fy": 360.0, "cx": 320.0, "cy": 240.0}
-    rgbs, _, _ = _render_gs2d_views(
-        gs2d_repo, model_dir, iteration, [np.asarray(p["c2w_opencv"]) for p in poses], intrinsics
-    )
+    camera_poses = [np.asarray(p["c2w_opencv"]) for p in poses]
+    rgbs, depths, alphas = _render_gs2d_views(gs2d_repo, model_dir, iteration, camera_poses, intrinsics)
     output_dir.mkdir(parents=True, exist_ok=True)
     for pose, rgb in zip(poses, rgbs, strict=True):
         imwrite(output_dir / f"{pose['name']}.png", rgb)
     write_json(output_dir / "poses.json", {"intrinsics": intrinsics, "poses": poses})
+    if depth_report_path is not None:
+        from wf.integrations.gs2d.tls_depth import (
+            load_tls_points,
+            project_tls_depth,
+            summarize_render_depth,
+        )
+
+        points = load_tls_points(terrain_spec_path.parent / "cropped_local.npy")
+        w, h = 320, 240
+        fovx = 2 * math.atan(intrinsics["width"] / (2 * intrinsics["fx"]))
+        fovy = 2 * math.atan(intrinsics["height"] / (2 * intrinsics["fy"]))
+        views = []
+        for pose, c2w, depth, alpha in zip(poses, camera_poses, depths, alphas, strict=True):
+            reference = project_tls_depth(points, c2w, w, h, fovx, fovy)
+            views.append({
+                "view": pose["name"],
+                **summarize_render_depth(reference, depth[1::2, 1::2], alpha[1::2, 1::2]),
+            })
+        write_json(depth_report_path, {"camera_height_m": camera_height_m, "views": views})
     return len(poses)
 
 
@@ -410,6 +438,10 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
     iterations = int(params.get("iterations", 15000))
     resolution_scale = int(params.get("resolution_scale", 2))
     collision_source = str(params.get("collision_source", "tls_hfield"))  # "tls_hfield" | "gs2d_tsdf"
+    tls_depth_weight = float(params.get("tls_depth_weight", 0.0))
+    if not math.isfinite(tls_depth_weight) or tls_depth_weight < 0:
+        raise ValueError("tls_depth_weight must be a finite, nonnegative number")
+    src_tls = raw_dir / "tls"
 
     # 1. Train 2DGS on the metric, undistorted pinhole COLMAP folder inside RawCapture
     splat_src = model_dir / "point_cloud" / f"iteration_{iterations}" / "point_cloud.ply"
@@ -447,7 +479,19 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
             train_cmd.extend(["--densify_grad_threshold", str(float(params["densify_grad_threshold"]))])
         if params.get("opacity_reset_interval") is not None:
             train_cmd.extend(["--opacity_reset_interval", str(int(params["opacity_reset_interval"]))])
-        subprocess.run(train_cmd, check=True)
+        train_env = os.environ.copy()
+        train_env.pop("WF_GS2D_TLS_SUPERVISION", None)
+        if tls_depth_weight:
+            if "WF_GS2D_TLS_SUPERVISION" not in (gs2d_repo / "train.py").read_text(encoding="utf-8"):
+                raise RuntimeError("TLS training hook missing. Run: python scripts/setup_third_party.py gs2d")
+            tls_config = vis_dir / "tls_depth_config.json"
+            write_json(tls_config, {
+                "terrain_spec": str(src_tls / "terrain_spec.json"),
+                "depth_weight": tls_depth_weight,
+                "virtual_every": int(params.get("tls_virtual_every", 4)),
+            })
+            train_env["WF_GS2D_TLS_SUPERVISION"] = str(tls_config)
+        subprocess.run(train_cmd, check=True, env=train_env)
 
     # 2. Extract 2DGS TSDF mesh + render held-out evaluation views
     render_cmd = [
@@ -479,14 +523,16 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
         shutil.copy2(splat_src, vis_dir / "splat.ply")
 
     # 3. Copy TLS hfield baseline & compare against 2DGS extracted mesh vertices (if present)
-    src_tls = raw_dir / "tls"
     tls_spec = json.loads((src_tls / "terrain_spec.json").read_text(encoding="utf-8"))
     shutil.copy2(src_tls / tls_spec["hfield_file"], phys_dir / tls_spec["hfield_file"])
     shutil.copy2(src_tls / "terrain_spec.json", phys_dir / "terrain_spec_tls.json")
     if (raw_dir / "alignment.json").exists():
         shutil.copy2(raw_dir / "alignment.json", out_dir / "alignment.json")
 
-    geom_metrics: dict[str, Any] = {"collision_source_active": collision_source}
+    geom_metrics: dict[str, Any] = {
+        "collision_source_active": collision_source,
+        "tls_depth_weight": tls_depth_weight,
+    }
     fuse_ply = model_dir / "train" / f"ours_{iterations}" / (
         "fuse_unbounded_post.ply" if params.get("mesh_unbounded") else "fuse_post.ply"
     )
@@ -538,6 +584,7 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
             gs2d_repo, model_dir, iterations, src_tls / "terrain_spec.json", audit_dir,
             camera_height_m=float(params.get("audit_cam_height_m", 0.45)),
             step_m=float(params.get("audit_step_m", 1.5)),
+            depth_report_path=diag_report_dir / "low_altitude_tls_depth.json" if tls_depth_weight else None,
         )
     except Exception as exc:
         geom_metrics["low_alt_audit_error"] = str(exc)

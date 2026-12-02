@@ -5,7 +5,8 @@
 # Usage on RTX 4090 server (no manual export needed — conda envs & ../data auto-discovered):
 #   python scripts/fetch_oxford_spires_keble04.py
 #   bash envs/gs2d/setup_4090_env.sh
-#   wf run recipes/w3_oxford_keble_demo.yaml --gpu 1 --run-id W03_keble04_demo_v4 --resume
+#   python scripts/setup_third_party.py gs2d
+#   wf run recipes/w3_oxford_keble_demo.yaml --gpu 1 --run-id W03_keble04_demo_v5 --resume
 # Replay the existing rollout in the MuJoCo/world environment. Add --video for a full terrain-repaired demo.
 #   python -m wf.integrations.gs2d.replay "${WM_DATA_ROOT:-../data}/02_runs/W03_keble04_demo_v4" --gpu 1
 name: w3_oxford_keble_demo
@@ -44,6 +45,8 @@ steps:
       opacity_reset_interval: 6000
       densify_until_iter: 20000
       data_device: cpu
+      tls_depth_weight: 0.15
+      tls_virtual_every: 4
       depth_trunc_m: 15.0
       mesh_voxel_size_m: 0.05
       mesh_sdf_trunc_m: 0.25
