@@ -262,24 +262,28 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
     collision_source = str(params.get("collision_source", "tls_hfield"))  # "tls_hfield" | "gs2d_tsdf"
 
     # 1. Train 2DGS on the metric, undistorted pinhole COLMAP folder inside RawCapture
-    train_cmd = [
-        sys.executable,
-        str(gs2d_repo / "train.py"),
-        "-s",
-        str(raw_dir / "colmap"),
-        "-i",
-        str(raw_dir / "images"),
-        "-m",
-        str(model_dir),
-        "-r",
-        str(resolution_scale),
-        "--iterations",
-        str(iterations),
-        "--eval",
-        "--port",
-        str(int(params.get("gui_port", 6099))),
-    ]
-    subprocess.run(train_cmd, check=True)
+    splat_src = model_dir / "point_cloud" / f"iteration_{iterations}" / "point_cloud.ply"
+    if splat_src.exists() and splat_src.stat().st_size > 0:
+        print(f"[RESUME] Found existing 2DGS model at {splat_src}; skipping train.py")
+    else:
+        train_cmd = [
+            sys.executable,
+            str(gs2d_repo / "train.py"),
+            "-s",
+            str(raw_dir / "colmap"),
+            "-i",
+            str(raw_dir / "images"),
+            "-m",
+            str(model_dir),
+            "-r",
+            str(resolution_scale),
+            "--iterations",
+            str(iterations),
+            "--eval",
+            "--port",
+            str(int(params.get("gui_port", 6099))),
+        ]
+        subprocess.run(train_cmd, check=True)
 
     # 2. Extract 2DGS TSDF mesh + render held-out evaluation views
     render_cmd = [

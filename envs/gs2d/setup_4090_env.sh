@@ -21,7 +21,7 @@ conda run --no-capture-output -n "${ENV_NAME}" pip install --upgrade pip wheel s
 conda run --no-capture-output -n "${ENV_NAME}" pip install \
   torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
 conda run --no-capture-output -n "${ENV_NAME}" pip install \
-  ninja plyfile tqdm opencv-python-headless imageio imageio-ffmpeg open3d matplotlib h5py pyyaml pydantic
+  ninja plyfile tqdm opencv-python-headless imageio imageio-ffmpeg mediapy open3d trimesh scipy matplotlib h5py pyyaml pydantic
 
 GS2D_DIR="${REPO_ROOT}/third_party/repos/gs2d"
 # GCC 13+ requires explicit #include <cstdint> for std::uintptr_t / uint32_t / uint64_t
