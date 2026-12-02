@@ -32,14 +32,32 @@ def build_hf_resolve_url(rel_path: str, hf_endpoint: str | None = None, revision
     return f"{base}/datasets/{HF_DATASET_REPO}/resolve/{revision}/{rel_path.lstrip('/')}"
 
 
+class _Redirect308Handler(urllib.request.HTTPRedirectHandler):
+    """Python 3.10 urllib does not auto-follow HTTP 308 Permanent Redirect (used by HF Xet/mirrors)."""
+
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302
+
+
 def download_with_resume(url: str, dest: Path, chunk_bytes: int = 4 * 1024 * 1024) -> Path:
-    """Download ``url`` to ``dest`` using ``.part`` staging and HTTP Range resume."""
+    """Download ``url`` to ``dest`` using ``.part`` staging, following 308 redirects & Range resume."""
+    import shutil
+    import subprocess
+
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and dest.stat().st_size > 0:
         print(f"[SKIP] Already exists: {dest} ({dest.stat().st_size / 1e6:.1f} MB)")
         return dest
 
     part = dest.with_suffix(dest.suffix + ".part")
+    curl_bin = shutil.which("curl")
+    if curl_bin:
+        print(f"[GET via curl] {url}")
+        cmd = [curl_bin, "-fL", "-C", "-", "--retry", "5", "--retry-delay", "3", "-o", str(part), url]
+        subprocess.run(cmd, check=True)
+        part.replace(dest)
+        print(f"[DONE] Saved {dest} ({dest.stat().st_size / 1e6:.1f} MB)")
+        return dest
+
     existing = part.stat().st_size if part.exists() else 0
     headers = {"User-Agent": "urban-world-factory/0.1"}
     if existing > 0:
@@ -48,8 +66,9 @@ def download_with_resume(url: str, dest: Path, chunk_bytes: int = 4 * 1024 * 102
     else:
         print(f"[GET] {url}")
 
+    opener = urllib.request.build_opener(_Redirect308Handler)
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with opener.open(req, timeout=60) as resp:
         status = getattr(resp, "status", 200)
         mode = "ab" if (existing > 0 and status == 206) else "wb"
         if mode == "wb":
