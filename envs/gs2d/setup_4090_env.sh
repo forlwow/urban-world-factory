@@ -21,9 +21,16 @@ conda run --no-capture-output -n "${ENV_NAME}" pip install --upgrade pip wheel s
 conda run --no-capture-output -n "${ENV_NAME}" pip install \
   torch==2.3.1 torchvision==0.18.1 --index-url https://download.pytorch.org/whl/cu121
 conda run --no-capture-output -n "${ENV_NAME}" pip install \
-  plyfile tqdm opencv-python-headless imageio imageio-ffmpeg open3d matplotlib h5py pyyaml pydantic
+  ninja plyfile tqdm opencv-python-headless imageio imageio-ffmpeg open3d matplotlib h5py pyyaml pydantic
 
 GS2D_DIR="${REPO_ROOT}/third_party/repos/gs2d"
+# GCC 13+ requires explicit #include <cstdint> for std::uintptr_t / uint32_t / uint64_t
+RAST_HDR="${GS2D_DIR}/submodules/diff-surfel-rasterization/cuda_rasterizer/rasterizer_impl.h"
+if [ -f "${RAST_HDR}" ] && ! grep -q "<cstdint>" "${RAST_HDR}"; then
+  echo "[PATCH] Adding #include <cstdint> to ${RAST_HDR} (GCC 13+ fix)"
+  sed -i '1i #include <cstdint>' "${RAST_HDR}"
+fi
+
 conda run --no-capture-output -n "${ENV_NAME}" pip install --no-build-isolation \
   "${GS2D_DIR}/submodules/diff-surfel-rasterization" \
   "${GS2D_DIR}/submodules/simple-knn"
