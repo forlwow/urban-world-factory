@@ -14,6 +14,7 @@ import math
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from wf.core.artifacts import (
     SceneGraphContract,
 )
 from wf.core.storage import DataRootManager, write_json
+from wf.integrations.gs2d.ground import load_ground_height
 from wf.native.oxford_spires_ingest import build_hfield_and_boxes_from_cloud
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -66,22 +68,35 @@ def zbuffer_composite_frame(
     """
     fg_rgb = np.asarray(fg_rgb, dtype=np.uint8)
     bg_rgb = np.asarray(bg_rgb, dtype=np.uint8)
-    fg_d = np.asarray(fg_depth, dtype=np.float32)
-
-    valid_fg = np.isfinite(fg_d) & (fg_d > min_fg_depth_m) & (fg_d < max_fg_depth_m)
-    if bg_depth is not None:
-        bg_d = np.asarray(bg_depth, dtype=np.float32)
-        bg_valid = np.isfinite(bg_d) & (bg_d > 0.05)
-        if bg_alpha is not None:
-            bg_a = np.asarray(bg_alpha, dtype=np.float32)
-            bg_valid = bg_valid & np.isfinite(bg_a) & (bg_a >= float(min_bg_alpha))
-        fg_wins = valid_fg & ((~bg_valid) | (fg_d <= bg_d + depth_bias_m))
-    else:
-        fg_wins = valid_fg
-
+    fg_wins = robot_visibility_mask(
+        fg_depth, bg_depth, min_fg_depth_m, max_fg_depth_m, depth_bias_m, bg_alpha, min_bg_alpha
+    )
     out = bg_rgb.copy()
     out[fg_wins] = fg_rgb[fg_wins]
     return out
+
+
+def robot_visibility_mask(
+    fg_depth: np.ndarray,
+    bg_depth: np.ndarray | None = None,
+    min_fg_depth_m: float = 0.05,
+    max_fg_depth_m: float = 45.0,
+    depth_bias_m: float = 0.02,
+    bg_alpha: np.ndarray | None = None,
+    min_bg_alpha: float = 0.5,
+) -> np.ndarray:
+    """Return the robot pixels selected by the compositor's depth rule."""
+    fg_d = np.asarray(fg_depth, dtype=np.float32)
+
+    valid_fg = np.isfinite(fg_d) & (fg_d > min_fg_depth_m) & (fg_d < max_fg_depth_m)
+    if bg_depth is None:
+        return valid_fg
+    bg_d = np.asarray(bg_depth, dtype=np.float32)
+    bg_valid = np.isfinite(bg_d) & (bg_d > 0.05)
+    if bg_alpha is not None:
+        bg_a = np.asarray(bg_alpha, dtype=np.float32)
+        bg_valid &= np.isfinite(bg_a) & (bg_a >= min_bg_alpha)
+    return valid_fg & ((~bg_valid) | (fg_d <= bg_d + depth_bias_m))
 
 
 def build_s10_low_altitude_audit_poses(
@@ -91,6 +106,7 @@ def build_s10_low_altitude_audit_poses(
     step_m: float = 1.0,
     max_length_m: float = 8.0,
     walkway_waypoints_xyz: list[list[float]] | None = None,
+    ground_height_at: Callable[[float, float], float] | None = None,
 ) -> list[dict[str, Any]]:
     """Generate S10-height (0.45 m) OpenCV ``c2w`` audit poses along the walkway centerline.
 
@@ -119,7 +135,12 @@ def build_s10_low_altitude_audit_poses(
         for idx, s_val in enumerate(sample_s):
             x_val = float(np.interp(s_val, arc, wps[:, 0]))
             y_val = float(np.interp(s_val, arc, wps[:, 1]))
-            z_g = float(np.interp(s_val, arc, wps[:, 2])) if wps.shape[1] >= 3 else ground_z_m
+            if ground_height_at is not None:
+                z_g = ground_height_at(x_val, y_val)
+            else:
+                z_g = float(np.interp(s_val, arc, wps[:, 2])) if wps.shape[1] >= 3 else ground_z_m
+            if not math.isfinite(z_g):
+                continue
             s_next = min(float(arc[-1]), s_val + 0.5)
             s_prev = max(0.0, s_val - 0.5)
             dx = float(np.interp(s_next, arc, wps[:, 0]) - np.interp(s_prev, arc, wps[:, 0]))
@@ -133,6 +154,8 @@ def build_s10_low_altitude_audit_poses(
                     {
                         "name": f"audit_{idx:02d}_s{s_val:.1f}m_{view_name}",
                         "c2w_opencv": c2w.tolist(),
+                        "ground_z_m": z_g,
+                        "camera_clearance_m": camera_height_m,
                     }
                 )
         return poses
@@ -141,18 +164,21 @@ def build_s10_low_altitude_audit_poses(
     x_start = max(0.0, x_min + 0.5)
     x_end = min(x_start + max_length_m, x_max - 0.5)
     y_mid = float(np.clip(0.0, y_min + 0.5, y_max - 0.5))
-    z_cam = ground_z_m + camera_height_m
-
     xs = np.arange(x_start, max(x_start + 0.1, x_end) + 1e-6, max(step_m, 0.25))
     for idx, x_val in enumerate(xs):
+        z_g = ground_height_at(float(x_val), y_mid) if ground_height_at is not None else ground_z_m
+        if not math.isfinite(z_g):
+            continue
         for view_name, yaw_deg in (("front", 0.0), ("left_35", 35.0), ("right_35", -35.0)):
             c2w = np.eye(4, dtype=np.float64)
             c2w[:3, :3] = _look_yaw(math.radians(yaw_deg))
-            c2w[:3, 3] = [float(x_val), y_mid, z_cam]
+            c2w[:3, 3] = [float(x_val), y_mid, z_g + camera_height_m]
             poses.append(
                 {
                     "name": f"audit_{idx:02d}_x{x_val:.1f}m_{view_name}",
                     "c2w_opencv": c2w.tolist(),
+                    "ground_z_m": z_g,
+                    "camera_clearance_m": camera_height_m,
                 }
             )
     return poses
@@ -204,8 +230,9 @@ def _render_gs2d_views(
     iteration: int,
     poses_c2w: list[np.ndarray],
     intrinsics: dict[str, float],
+    depth_ratio: float = 0.0,
 ) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
-    """Render RGB (uint8), expected metric depth (float32) & opacity alpha (float32) from 2DGS."""
+    """Render RGB, optical-axis depth in meters, and opacity from 2DGS."""
     sys.path.insert(0, str(gs2d_repo))
     import torch
     from gaussian_renderer import render as gs2d_render
@@ -226,6 +253,7 @@ def _render_gs2d_views(
     gaussians.load_ply(str(ply_path))
     bg = torch.tensor([0.0, 0.0, 0.0], dtype=torch.float32, device="cuda")
     pipe = _PipeCfg()
+    pipe.depth_ratio = depth_ratio
 
     w = int(round(intrinsics["width"]))
     h = int(round(intrinsics["height"]))
@@ -258,16 +286,10 @@ def _render_gs2d_views(
             cam = MiniCam(w, h, fovy, fovx, znear, zfar, w2c_t, full_proj)
             out = gs2d_render(cam, gaussians, pipe, bg)
             rgb = (out["render"].clamp(0.0, 1.0).permute(1, 2, 0).cpu().numpy() * 255.0).astype(np.uint8)
-            depth_tensor = out.get("surf_depth", out.get("rend_dist"))
-            if depth_tensor is not None:
-                depth = depth_tensor.squeeze(0).detach().cpu().numpy().astype(np.float32)
-            else:
-                depth = np.full((h, w), 50.0, dtype=np.float32)
-            alpha_tensor = out.get("rend_alpha")
-            if alpha_tensor is not None:
-                alpha = alpha_tensor.squeeze(0).detach().cpu().numpy().astype(np.float32)
-            else:
-                alpha = np.ones((h, w), dtype=np.float32)
+            if "surf_depth" not in out or "rend_alpha" not in out:
+                raise RuntimeError("2DGS renderer must provide surf_depth and rend_alpha")
+            depth = out["surf_depth"].squeeze(0).detach().cpu().numpy().astype(np.float32)
+            alpha = out["rend_alpha"].squeeze(0).detach().cpu().numpy().astype(np.float32)
             rgbs.append(rgb)
             depths.append(depth)
             alphas.append(alpha)
@@ -324,6 +346,39 @@ def _export_test_view_checks(
         "test_psnr_mean_db": round(float(np.mean(psnrs)), 3),
         "test_psnr_median_db": round(float(np.median(psnrs)), 3),
     }
+
+
+def write_low_altitude_audit(
+    gs2d_repo: Path,
+    model_dir: Path,
+    iteration: int,
+    terrain_spec_path: Path,
+    output_dir: Path,
+    camera_height_m: float = 0.45,
+    step_m: float = 1.5,
+) -> int:
+    """Render route previews at a fixed height above the TLS terrain."""
+    from imageio.v2 import imwrite
+
+    spec = json.loads(terrain_spec_path.read_text(encoding="utf-8"))
+    poses = build_s10_low_altitude_audit_poses(
+        bounds_xy=spec["bounds_xy"],
+        camera_height_m=camera_height_m,
+        step_m=step_m,
+        walkway_waypoints_xyz=spec.get("walkway_waypoints_xyz"),
+        ground_height_at=load_ground_height(terrain_spec_path.parent, spec),
+    )
+    if not poses:
+        raise ValueError("No route preview positions were on the TLS heightfield")
+    intrinsics = {"width": 640.0, "height": 480.0, "fx": 360.0, "fy": 360.0, "cx": 320.0, "cy": 240.0}
+    rgbs, _, _ = _render_gs2d_views(
+        gs2d_repo, model_dir, iteration, [np.asarray(p["c2w_opencv"]) for p in poses], intrinsics
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for pose, rgb in zip(poses, rgbs, strict=True):
+        imwrite(output_dir / f"{pose['name']}.png", rgb)
+    write_json(output_dir / "poses.json", {"intrinsics": intrinsics, "poses": poses})
+    return len(poses)
 
 
 def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
@@ -478,28 +533,12 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
     geom_metrics.update(test_check_metrics)
 
     audit_dir = run_dir / "report" / "demos" / "low_alt_audit"
-    audit_dir.mkdir(parents=True, exist_ok=True)
-    audit_poses = build_s10_low_altitude_audit_poses(
-        bounds_xy=tls_spec["bounds_xy"],
-        ground_z_m=float(tls_spec["spawn_xyz"][2]) - 0.45,
-        camera_height_m=float(params.get("audit_cam_height_m", 0.45)),
-        step_m=float(params.get("audit_step_m", 1.5)),
-        walkway_waypoints_xyz=tls_spec.get("walkway_waypoints_xyz"),
-    )
-    audit_intr = {"width": 640.0, "height": 480.0, "fx": 360.0, "fy": 360.0, "cx": 320.0, "cy": 240.0}
     try:
-        import imageio.v2 as imageio
-
-        rgbs, _, _ = _render_gs2d_views(
-            gs2d_repo,
-            model_dir,
-            iterations,
-            [np.asarray(p["c2w_opencv"], dtype=np.float64) for p in audit_poses],
-            audit_intr,
+        geom_metrics["low_alt_audit_images"] = write_low_altitude_audit(
+            gs2d_repo, model_dir, iterations, src_tls / "terrain_spec.json", audit_dir,
+            camera_height_m=float(params.get("audit_cam_height_m", 0.45)),
+            step_m=float(params.get("audit_step_m", 1.5)),
         )
-        for p_info, rgb in zip(audit_poses, rgbs, strict=True):
-            imageio.imwrite(audit_dir / f"{p_info['name']}.png", rgb)
-        geom_metrics["low_alt_audit_images"] = len(rgbs)
     except Exception as exc:
         geom_metrics["low_alt_audit_error"] = str(exc)
 

@@ -18,6 +18,8 @@ from wf.integrations.deeprobotics_s10.ext.s10_campus_cfg import (
     S10RolloutPlan,
     sample_command_at_time,
 )
+from wf.integrations.gs2d.ground import load_ground_height
+from wf.integrations.gs2d.replay import _compare_background
 from wf.integrations.gs2d.worker import (
     build_s10_low_altitude_audit_poses,
     compute_tls_vs_cloud_elevation_metrics,
@@ -213,6 +215,46 @@ def test_courtyard_profile_and_plan_export_fg_depth() -> None:
 
     plan = S10RolloutPlan.from_params({"export_fg_depth": True})
     assert plan.export_fg_depth is True
+
+
+def test_audit_samples_tls_slope_with_legacy_zero_height_waypoints(tmp_path: Path) -> None:
+    pytest.importorskip("imageio")
+    write_png_u16(tmp_path / "ground.png", np.array([[0, 65535], [0, 65535]], dtype=np.uint16))
+    sample = load_ground_height(tmp_path, {
+        "hfield_file": "ground.png", "mujoco_size": [1.5, 1.0, 0.6, 0.1],
+        "center_xy": [1.5, 0.0], "z_min_m": 0.2,
+    })
+    poses = build_s10_low_altitude_audit_poses(
+        [0.0, 3.0, -1.0, 1.0],
+        step_m=1.5,
+        walkway_waypoints_xyz=[[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]],
+        ground_height_at=sample,
+    )[::3]
+    np.testing.assert_allclose([p["ground_z_m"] for p in poses], [0.2, 0.5, 0.8])
+    np.testing.assert_allclose([p["c2w_opencv"][2][3] for p in poses], [0.65, 0.95, 1.25])
+    assert math.isnan(sample(3.5, 0.0))
+
+
+def test_geometry_repair_replaces_color_and_depth_only_on_near_ground() -> None:
+    tls = {
+        "rgb": np.full((1, 5, 3), 87, dtype=np.uint8),
+        "depth": np.array([[2.0, 2.0, 2.0, 10.0, 2.0]]),
+        "ground": np.array([[True, True, False, True, True]]),
+    }
+    rgb = np.zeros_like(tls["rgb"])
+    depth = np.array([[0.5, 2.03, 0.5, 0.5, 0.0]])
+    alpha = np.array([[1.0, 1.0, 1.0, 1.0, 0.0]])
+    near = tls["ground"] & (tls["depth"] <= 8.0)
+    fixed_rgb, fixed_depth, fixed_alpha, counts, mask = _compare_background(
+        tls, near, rgb, depth, alpha, 0.1
+    )
+    assert mask.tolist() == [[True, False, False, False, True]]
+    np.testing.assert_array_equal(fixed_rgb[mask], tls["rgb"][mask])
+    np.testing.assert_array_equal(fixed_rgb[~mask], rgb[~mask])
+    np.testing.assert_allclose(fixed_depth, [[2.0, 2.03, 0.5, 0.5, 2.0]])
+    np.testing.assert_allclose(fixed_alpha, [[1.0, 1.0, 1.0, 1.0, 1.0]])
+    assert counts["gs_early_ground_pixels"] == 1
+    assert counts["ground_replaced_pixels"] == 2
 
 
 def test_default_data_root_layout_a(monkeypatch: pytest.MonkeyPatch) -> None:
