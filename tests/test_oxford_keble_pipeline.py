@@ -210,6 +210,12 @@ def test_courtyard_profile_and_plan_export_fg_depth() -> None:
     assert plan.export_fg_depth is True
 
 
+def test_default_data_root_layout_a(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("WM_DATA_ROOT", raising=False)
+    mgr = DataRootManager()
+    assert mgr.root == (REPO_ROOT.parent / "data").resolve()
+
+
 def test_external_hfield_mujoco_smoke_if_installed(tmp_path: Path) -> None:
     """Live MuJoCo integration smoke on synthetic Oxford hfield + boxes (runs if mujoco+assets exist)."""
     mujoco = pytest.importorskip("mujoco")

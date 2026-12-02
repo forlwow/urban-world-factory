@@ -29,12 +29,31 @@ KIND_TO_SUBDIR: dict[ArtifactKind, str] = {
 }
 
 
+def default_data_root() -> Path:
+    """Resolve default ``WM_DATA_ROOT`` to sibling ``../data`` next to the repo (Layout A).
+
+    Layout A keeps the Git repository and all datasets/weights/outputs inside one
+    portable parent workspace folder::
+
+        <workspace>/
+        ├── urban-world-factory/   # Git repo
+        └── data/                  # default WM_DATA_ROOT (00_weights..03_releases)
+    """
+    env_root = os.environ.get("WM_DATA_ROOT")
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+    repo_root = Path(__file__).resolve().parents[3]
+    return (repo_root.parent / "data").resolve()
+
+
 class DataRootManager:
     """Manages the 4-zone output structure under ``$WM_DATA_ROOT``."""
 
     def __init__(self, root: Path | str | None = None) -> None:
-        env_root = os.environ.get("WM_DATA_ROOT", "/tmp/wm_data")
-        self.root = Path(root if root is not None else env_root).expanduser().resolve()
+        if root is not None:
+            self.root = Path(root).expanduser().resolve()
+        else:
+            self.root = default_data_root()
 
     @property
     def weights_dir(self) -> Path:

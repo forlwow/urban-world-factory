@@ -97,12 +97,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Fetch Oxford Spires Keble College 04 (nvs_keble_04.zip + gt_cloud_merged.pcd)."
     )
-    default_root = Path(os.environ.get("WM_DATA_ROOT", "/tmp/wm_data")).expanduser()
+    repo_root = Path(__file__).resolve().parents[1]
+    env_root = os.environ.get("WM_DATA_ROOT")
+    default_root = Path(env_root).expanduser().resolve() if env_root else (repo_root.parent / "data").resolve()
     parser.add_argument(
         "--out-dir",
         type=Path,
         default=default_root / "01_artifacts" / "raw_captures" / "oxford_spires_keble_04_source",
-        help="Destination directory outside Git (default: $WM_DATA_ROOT/01_artifacts/raw_captures/oxford_spires_keble_04_source).",
+        help="Destination directory outside Git (default: $WM_DATA_ROOT or sibling ../data).",
     )
     parser.add_argument(
         "--hf-endpoint",
