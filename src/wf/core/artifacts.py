@@ -102,6 +102,8 @@ class SceneGraphContract(BaseModel):
         }
     )
     dynamic_actors: list[dict[str, Any]] = Field(default_factory=list)
+    terrain_preset: str | None = None
+    extra: dict[str, Any] = Field(default_factory=dict)
 
 
 class EpisodeMetaContract(BaseModel):

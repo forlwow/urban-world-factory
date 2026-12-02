@@ -213,6 +213,8 @@ class DAGRunner:
                 gpu_id=gpu_id,
                 git_commit=git_info["commit"],
                 config_hash=cfg_hash,
+                robot_config=recipe.robot_config,
+                scene_config=recipe.scene_config,
             )
 
             t0 = time.perf_counter()

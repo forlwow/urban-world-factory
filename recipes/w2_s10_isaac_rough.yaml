@@ -1,0 +1,46 @@
+# Week 2 single-RTX-4090 recipe: Official Lynx S10 inside Isaac Sim 5.1.0 + Isaac Lab 2.3.2
+# Zero real robot / zero real campus capture required.
+# Usage on 4090 server:
+#   export WF_ENV_CMD_DEEPROBOTICS_S10="conda run --no-capture-output -n isaac_s10 python"
+#   export WM_DATA_ROOT=/data/urban-world-factory
+#   wf run recipes/w2_s10_isaac_rough.yaml --gpu 0 --run-id 20261205_W02_s10_isaac --resume
+name: w2_s10_isaac_rough
+description: Week 2 single-4090 S10 rollout on Isaac Lab built-in rough/stairs terrain + L4a physics verification.
+robot_config: configs/robots/lynx_s10.yaml
+scene_config: configs/scenes/campus_stairs.yaml
+
+steps:
+  - id: scene
+    op: native.scene.builtin_terrain
+    params:
+      scene_id: w2_isaac_rough_stairs
+      terrain_preset: isaac_rough_mixed
+
+  - id: sim
+    op: deeprobotics_s10.isaac_rollout
+    params:
+      num_episodes: 6
+      episode_duration_s: 6.0
+      fps: 20.0
+      render_wh: [640, 480]
+      enable_cameras: true
+      enable_lidars: true
+      lidar_channels: 16
+      lidar_horizontal_rays: 90
+      # Dual-gait routing: `basic` (0x3002, <=10cm stairs) or `stair` (0x3003, 12-20cm stairs)
+      gait_mode: basic
+      policy: pretrained_onnx
+      heading_hold_kp: 1.2
+      command_profiles:
+        - stairs_climb
+        - s_curve_avoid
+        - lateral_and_spin
+        - stop_and_go
+        - cruise_forward
+
+  - id: verify_phys
+    op: native.verify.physics_rules
+    params:
+      max_tilt_deg: 45.0
+      min_base_z_m: 0.08
+      max_speed_mps: 8.5

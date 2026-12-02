@@ -64,6 +64,22 @@ pytest
 ruff check src tests scripts
 ```
 
+## Week 2：官方 Lynx S10 仿真与多传感器录制（双后端）
+
+- **单张 RTX 4090（主线：Isaac Sim 5.1.0 + Isaac Lab 2.3.2）**：
+  ```bash
+  bash envs/deeprobotics_s10/setup_4090_env.sh
+  export WF_ENV_CMD_DEEPROBOTICS_S10="conda run --no-capture-output -n isaac_s10 python"
+  wf run recipes/w2_s10_isaac_rough.yaml --gpu 0 --run-id W02_s10_isaac --resume
+  ```
+- **纯 CPU / EGL 轻量实跑验证（官方 `S10.xml` / `S10_track.xml` + 预训练 `policy.onnx`）**：
+  ```bash
+  bash envs/deeprobotics_s10_mujoco/setup_mujoco_env.sh
+  export WF_ENV_CMD_DEEPROBOTICS_S10_MUJOCO="$(pwd)/.venv_s10_mujoco/bin/python"
+  wf run recipes/w2_s10_mujoco_cpu.yaml --run-id W02_s10_mujoco --resume
+  .venv_s10_mujoco/bin/python scripts/render_episode_report.py "$WM_DATA_ROOT/02_runs/W02_s10_mujoco"
+  ```
+
 ---
 
 ## 核心约定文档索引（新成员 / 跨机器必读）

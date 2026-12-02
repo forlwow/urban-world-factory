@@ -1,0 +1,45 @@
+# Week 2 pure-CPU/EGL live physics recipe: Official Lynx S10 MJCF + official policy.onnx
+# Runs real 16-DoF rigid-body dynamics, 4 pinhole cameras, depth, dual LiDAR, and L4a physics QA without a GPU.
+# Usage:
+#   export WF_ENV_CMD_DEEPROBOTICS_S10_MUJOCO="/path/to/mujoco_venv/bin/python"
+#   wf run recipes/w2_s10_mujoco_cpu.yaml --resume
+name: w2_s10_mujoco_cpu
+description: Week 2 CPU-runnable real physics verification using official S10.xml + policy.onnx on procedural stairs.
+robot_config: configs/robots/lynx_s10.yaml
+scene_config: configs/scenes/campus_stairs.yaml
+
+steps:
+  - id: scene
+    op: native.scene.builtin_terrain
+    params:
+      scene_id: w2_mujoco_campus_stairs
+      terrain_preset: mujoco_stairs
+      step_height_m: 0.08
+      num_steps: 4
+      step_tread_m: 0.36
+
+  - id: sim
+    op: deeprobotics_s10.mujoco_rollout
+    params:
+      num_episodes: 3
+      episode_duration_s: 5.0
+      fps: 10.0
+      render_wh: [320, 240]
+      enable_cameras: true
+      enable_lidars: true
+      lidar_channels: 16
+      lidar_horizontal_rays: 60
+      gait_mode: basic
+      policy: pretrained_onnx
+      heading_hold_kp: 1.5
+      command_profiles:
+        - stairs_climb
+        - s_curve_avoid
+        - lateral_and_spin
+
+  - id: verify_phys
+    op: native.verify.physics_rules
+    params:
+      max_tilt_deg: 45.0
+      min_base_z_m: 0.08
+      max_speed_mps: 8.5
