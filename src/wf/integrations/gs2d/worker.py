@@ -386,6 +386,12 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
             train_cmd.extend(["--data_device", str(params["data_device"])])
         if params.get("densify_until_iter") is not None:
             train_cmd.extend(["--densify_until_iter", str(int(params["densify_until_iter"]))])
+        if params.get("percent_dense") is not None:
+            train_cmd.extend(["--percent_dense", str(float(params["percent_dense"]))])
+        if params.get("densify_grad_threshold") is not None:
+            train_cmd.extend(["--densify_grad_threshold", str(float(params["densify_grad_threshold"]))])
+        if params.get("opacity_reset_interval") is not None:
+            train_cmd.extend(["--opacity_reset_interval", str(int(params["opacity_reset_interval"]))])
         subprocess.run(train_cmd, check=True)
 
     # 2. Extract 2DGS TSDF mesh + render held-out evaluation views
@@ -592,12 +598,16 @@ def _run_gs2d_composite_demo(req: dict[str, Any]) -> None:
             gs2d_repo, model_dir, iteration, [m for m in front_c2w], intr_all["cam_front"]
         )
 
+        params = req.get("params", {})
+        depth_bias_m = float(params.get("depth_bias_m", 0.25))
         comp_tp: list[np.ndarray] = []
         side_by_side: list[np.ndarray] = []
         for fg_rgb, fg_d, bg_rgb, bg_d, bg_a, front_rgb in zip(
             fg_frames, fg_depth_tp, bg_tp_rgbs, bg_tp_depths, bg_tp_alphas, bg_front_rgbs, strict=True
         ):
-            merged = zbuffer_composite_frame(fg_rgb, fg_d, bg_rgb, bg_d, bg_alpha=bg_a)
+            merged = zbuffer_composite_frame(
+                fg_rgb, fg_d, bg_rgb, bg_d, depth_bias_m=depth_bias_m, bg_alpha=bg_a
+            )
             comp_tp.append(merged)
             side_by_side.append(np.concatenate([merged, front_rgb], axis=1))
 

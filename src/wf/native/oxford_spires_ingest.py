@@ -1378,6 +1378,8 @@ class OxfordSpiresIngestOp(BaseOperator):
         roi_xy_bounds = params.get("roi_xy_bounds")  # optional [xmin, xmax, ymin, ymax] in world frame
         spawn_offset_m = float(params.get("spawn_offset_m", 0.0))
         use_full_courtyard_for_gs = bool(params.get("use_full_courtyard_for_gs", False))
+        gs_courtyard_radius_raw = params.get("gs_courtyard_radius_m")
+        gs_courtyard_radius_m = float(gs_courtyard_radius_raw) if gs_courtyard_radius_raw is not None else None
         max_gs_frames = int(params.get("max_gs_frames", 700))
         gs_tls_margin_m = float(params.get("gs_tls_margin_m", 15.0))
         gs_max_init_points = int(params.get("gs_max_init_points", 100000))
@@ -1392,22 +1394,34 @@ class OxfordSpiresIngestOp(BaseOperator):
         if not walkway_frames:
             raise RuntimeError("No camera frames remained after ROI / walkway filtering.")
 
+        walkway_cam_pos_w = np.asarray([fr.c2w_opencv[:3, 3] for fr in walkway_frames], dtype=np.float64)
         if use_full_courtyard_for_gs:
+            gs_pool = all_frames
+            if gs_courtyard_radius_m is not None and gs_courtyard_radius_m > 0.0:
+                w_mid = walkway_cam_pos_w[:, :2].mean(axis=0)
+                r2 = gs_courtyard_radius_m * gs_courtyard_radius_m
+                gs_pool = [
+                    fr
+                    for fr in all_frames
+                    if float(np.sum((fr.c2w_opencv[:2, 3] - w_mid) ** 2)) <= r2
+                ]
+                if len(gs_pool) < len(walkway_frames):
+                    gs_pool = all_frames
             gs_frames, gs_sel_info = select_walkway_frames(
-                all_frames,
+                gs_pool,
                 max_frames=max_gs_frames,
-                walkway_length_m=0.0,  # keep full courtyard loop across all 3 cameras
+                walkway_length_m=0.0,  # keep all frames inside courtyard radius / loop
                 roi_xy_bounds=roi_xy_bounds,
             )
             selected = gs_frames
             walkway_info["gs_full_courtyard"] = True
+            walkway_info["gs_courtyard_radius_m"] = gs_courtyard_radius_m
             walkway_info["gs_frames_selected"] = len(gs_frames)
             walkway_info["gs_camera_counts"] = gs_sel_info.get("camera_counts", {})
         else:
             selected = walkway_frames
             walkway_info["gs_full_courtyard"] = False
 
-        walkway_cam_pos_w = np.asarray([fr.c2w_opencv[:3, 3] for fr in walkway_frames], dtype=np.float64)
         gs_cam_pos_w = np.asarray([fr.c2w_opencv[:3, 3] for fr in selected], dtype=np.float64)
 
         # 3. Load & crop TLS point cloud around the S10 walkway corridor (for high-res MuJoCo hfield)
