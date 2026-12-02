@@ -360,6 +360,96 @@ def _load_colmap_text(sparse_dir: Path) -> tuple[dict[int, CameraModel], list[Fr
     return cameras, frames
 
 
+_COLMAP_MODEL_SPECS: dict[int, tuple[str, int]] = {
+    0: ("SIMPLE_PINHOLE", 3),
+    1: ("PINHOLE", 4),
+    2: ("SIMPLE_RADIAL", 4),
+    3: ("RADIAL", 5),
+    4: ("OPENCV", 8),
+    5: ("OPENCV_FISHEYE", 8),
+    6: ("FULL_OPENCV", 12),
+    7: ("FOV", 5),
+    8: ("SIMPLE_RADIAL_FISHEYE", 4),
+    9: ("RADIAL_FISHEYE", 5),
+    10: ("THIN_PRISM_FISHEYE", 12),
+}
+
+
+def _load_colmap_binary(sparse_dir: Path) -> tuple[dict[int, CameraModel], list[FrameRecord]] | None:
+    """Parse COLMAP binary ``cameras.bin`` and ``images.bin``."""
+    cam_bin = sparse_dir / "cameras.bin"
+    img_bin = sparse_dir / "images.bin"
+    if not (cam_bin.exists() and img_bin.exists()):
+        return None
+
+    cameras: dict[int, CameraModel] = {}
+    with cam_bin.open("rb") as fh:
+        num_cams = struct.unpack("<Q", fh.read(8))[0]
+        for _ in range(num_cams):
+            cid, model_id, w, h = struct.unpack("<iiQQ", fh.read(24))
+            model_name, n_params = _COLMAP_MODEL_SPECS.get(model_id, ("PINHOLE", 4))
+            params = list(struct.unpack(f"<{n_params}d", fh.read(8 * n_params)))
+            if model_name == "SIMPLE_PINHOLE":
+                f, cx, cy = params[0], params[1], params[2]
+                model_name, params = "PINHOLE", [f, f, cx, cy]
+            cameras[cid] = CameraModel(camera_id=cid, model=model_name, width=int(w), height=int(h), params=params)
+
+    frames: list[FrameRecord] = []
+    with img_bin.open("rb") as fh:
+        num_imgs = struct.unpack("<Q", fh.read(8))[0]
+        for _ in range(num_imgs):
+            img_id = struct.unpack("<i", fh.read(4))[0]
+            qw, qx, qy, qz, tx, ty, tz = struct.unpack("<7d", fh.read(56))
+            cid = struct.unpack("<i", fh.read(4))[0]
+            name_bytes = bytearray()
+            while True:
+                ch = fh.read(1)
+                if not ch or ch == b"\x00":
+                    break
+                name_bytes.extend(ch)
+            rel = name_bytes.decode("utf-8", errors="ignore")
+            num_pts2d = struct.unpack("<Q", fh.read(8))[0]
+            fh.seek(num_pts2d * 24, os.SEEK_CUR)
+            r_cw = qvec_wxyz_to_rotmat(np.array([qw, qx, qy, qz], dtype=np.float64))
+            tvec = np.array([tx, ty, tz], dtype=np.float64)
+            c2w = np.eye(4, dtype=np.float64)
+            c2w[:3, :3] = r_cw.T
+            c2w[:3, 3] = -(r_cw.T @ tvec)
+            split = "eval" if ("eval" in Path(rel).name.lower() or "val" in Path(rel).name.lower()) else "train"
+            frames.append(FrameRecord(image_id=img_id, camera_id=cid, rel_path=rel, c2w_opencv=c2w, split=split))
+    return cameras, frames
+
+
+def _discover_nvs_root_and_load(
+    nvs_dir: Path,
+) -> tuple[Path, dict[int, CameraModel], list[FrameRecord]] | None:
+    """Recursively locate Oxford Spires ``transforms_*.json`` or COLMAP ``sparse/0`` inside ``nvs_dir``."""
+    # 1. Check for Nerfstudio / Oxford Spires transforms JSON up to 3 levels deep
+    cand_dirs = [nvs_dir]
+    for p in sorted(nvs_dir.rglob("transforms*.json")):
+        if p.parent not in cand_dirs:
+            cand_dirs.append(p.parent)
+    for d in cand_dirs:
+        parsed = _load_transforms_json(d)
+        if parsed is not None:
+            return d, parsed[0], parsed[1]
+
+    # 2. Check for COLMAP cameras.txt or cameras.bin anywhere inside nvs_dir
+    for pat, loader in (("cameras.txt", _load_colmap_text), ("cameras.bin", _load_colmap_binary)):
+        for cam_file in sorted(nvs_dir.rglob(pat)):
+            sparse_dir = cam_file.parent
+            parsed = loader(sparse_dir)
+            if parsed is not None:
+                # Resolve image root (parent of sparse/ or colmap/)
+                img_root = sparse_dir
+                for parent in (sparse_dir.parent, sparse_dir.parent.parent, sparse_dir.parent.parent.parent, nvs_dir):
+                    if (parent / "images").exists() or (parent / "images_train_eval").exists():
+                        img_root = parent
+                        break
+                return img_root, parsed[0], parsed[1]
+    return None
+
+
 def _undistort_image_to_pinhole(
     src_img: Path,
     dst_img: Path,
@@ -735,18 +825,15 @@ class OxfordSpiresIngestOp(BaseOperator):
                 "Run: python scripts/fetch_oxford_spires_keble04.py"
             )
 
-        # 1. Load cameras & frames (support both transforms*.json and COLMAP sparse/0)
-        parsed = _load_transforms_json(nvs_dir)
-        if parsed is None:
-            for cand in (nvs_dir / "sparse" / "0", nvs_dir / "colmap" / "sparse" / "0"):
-                parsed = _load_colmap_text(cand)
-                if parsed is not None:
-                    break
-        if parsed is None:
+        # 1. Recursively locate cameras & frames (transforms*.json or COLMAP .txt/.bin)
+        discovered = _discover_nvs_root_and_load(nvs_dir)
+        if discovered is None:
+            top_entries = sorted(p.name for p in nvs_dir.iterdir())[:20]
             raise FileNotFoundError(
-                f"No transforms_*.json or COLMAP sparse/0/*.txt found inside {nvs_dir}"
+                f"No transforms_*.json or COLMAP cameras.txt/cameras.bin found under {nvs_dir}. "
+                f"Top-level entries: {top_entries}"
             )
-        cameras, all_frames = parsed
+        nvs_root, cameras, all_frames = discovered
 
         # Optional frame subsampling / walkway slice
         max_frames = int(params.get("max_frames", 240))
@@ -816,7 +903,13 @@ class OxfordSpiresIngestOp(BaseOperator):
         out_frames: list[FrameRecord] = []
         fov_scale = float(params.get("undistort_fov_scale", 0.85))
         for new_id, fr in enumerate(selected, start=1):
-            src_img = nvs_dir / fr.rel_path
+            src_img = nvs_root / fr.rel_path
+            if not src_img.exists():
+                for sub in ("images", "images_train_eval"):
+                    alt = nvs_root / sub / fr.rel_path
+                    if alt.exists():
+                        src_img = alt
+                        break
             flat_name = f"{fr.split}_{new_id:04d}{Path(fr.rel_path).suffix or '.jpg'}"
             dst_img = images_out / flat_name
             cam_orig = cameras[fr.camera_id]
