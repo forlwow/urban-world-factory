@@ -16,10 +16,10 @@ if ! conda env list | awk '{print $1}' | grep -qx "${ENV_NAME}"; then
   conda create -y -n "${ENV_NAME}" python=3.10
 fi
 
-echo "[3/4] Installing PyTorch (CUDA 12.1) + 2DGS CUDA rasterizer extensions..."
+echo "[3/4] Installing PyTorch 2.5.1 (CUDA 12.4, GCC 13 compatible) + 2DGS CUDA rasterizer extensions..."
 conda run --no-capture-output -n "${ENV_NAME}" pip install --upgrade pip wheel setuptools
 conda run --no-capture-output -n "${ENV_NAME}" pip install \
-  torch==2.3.1 torchvision==0.18.1 --index-url https://download.pytorch.org/whl/cu121
+  torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
 conda run --no-capture-output -n "${ENV_NAME}" pip install \
   ninja plyfile tqdm opencv-python-headless imageio imageio-ffmpeg open3d matplotlib h5py pyyaml pydantic
 
