@@ -24,10 +24,15 @@ from wf.integrations.gs2d.worker import (
     zbuffer_composite_frame,
 )
 from wf.native.oxford_spires_ingest import (
+    FrameRecord,
+    align_frames_to_gt_tum,
     build_hfield_and_boxes_from_cloud,
     compute_local_walkway_transform,
     estimate_sim3_umeyama,
+    extract_timestamp_and_cam,
     read_pcd_xyz,
+    read_tum_trajectory,
+    select_walkway_frames,
     write_binary_pcd_xyz,
     write_png_u16,
 )
@@ -279,3 +284,150 @@ def test_external_hfield_mujoco_smoke_if_installed(tmp_path: Path) -> None:
     assert t_lw.shape == (4, 4) and "T_local_world" in info
     hf_spec = build_hfield_and_boxes_from_cloud(np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [2.0, 2.0, 0.1]]), tmp_path / "hf_unit")
     assert (tmp_path / "hf_unit" / hf_spec["hfield_file"]).exists()
+
+
+def test_gt_tum_sim3_alignment_and_unaligned_guard(tmp_path: Path) -> None:
+    """Verify unscaled/rotated COLMAP poses align to TLS meters via gt-tum.txt (Sim(3))."""
+    ts0, cam0 = extract_timestamp_and_cam(
+        "images_train_eval/alphasense_driver_ros_cam1_debayered_image_compressed/train_1710248123.492273234.jpg"
+    )
+    assert ts0 is not None and abs(ts0 - 1710248123.4922732) < 1e-4
+    assert cam0 == "cam1"
+
+    # Build a 25 m curved GT trajectory in TLS meters + write gt-tum.txt
+    tum_lines = ["# timestamp tx ty tz qx qy qz qw"]
+    t0 = 1710248100.0
+    theta = math.radians(42.0)
+    r_col_to_gt = np.array(
+        [[math.cos(theta), -math.sin(theta), 0.0], [math.sin(theta), math.cos(theta), 0.0], [0.0, 0.0, 1.0]]
+    )
+    scale_col_to_gt = 12.5  # mimics raw COLMAP radius ~2.4 vs ~30 m courtyard
+    t_col_to_gt = np.array([15.0, -8.0, 2.0])
+
+    # Inverse Sim(3): gt -> raw COLMAP
+    r_gt_to_col = r_col_to_gt.T
+    frames_colmap: list[FrameRecord] = []
+    gt_pts_check: list[np.ndarray] = []
+    for i in range(25):
+        ts = t0 + i * 0.2
+        p_base = np.array([float(i), 0.15 * math.sin(i * 0.25), 1.5], dtype=np.float64)
+        tum_lines.append(f"{ts:.9f} {p_base[0]:.6f} {p_base[1]:.6f} {p_base[2]:.6f} 0 0 0 1")
+        # Construct raw COLMAP frame corresponding to cam0 at this timestamp
+        c2w_gt = np.eye(4, dtype=np.float64)
+        c2w_gt[:3, 3] = p_base
+        c2w_col = np.eye(4, dtype=np.float64)
+        c2w_col[:3, :3] = r_gt_to_col @ c2w_gt[:3, :3]
+        c2w_col[:3, 3] = (r_gt_to_col @ (p_base - t_col_to_gt)) / scale_col_to_gt
+        frames_colmap.append(
+            FrameRecord(
+                image_id=i + 1,
+                camera_id=1,
+                rel_path=f"alphasense_driver_ros_cam0_debayered_image_compressed/train_{ts:.9f}.jpg",
+                c2w_opencv=c2w_col,
+                split="train",
+            )
+        )
+        gt_pts_check.append(p_base)
+
+    tum_path = tmp_path / "gt-tum.txt"
+    tum_path.write_text("\n".join(tum_lines) + "\n", encoding="utf-8")
+    tum_ts, tum_pos, tum_rot = read_tum_trajectory(tum_path)
+    assert len(tum_ts) == 25
+
+    pts3d_col = np.array([[0.1, 0.2, 0.0], [0.5, -0.3, 0.1]], dtype=np.float64)
+    aligned_frames, aligned_pts, sim3_info = align_frames_to_gt_tum(
+        frames_colmap, tum_ts, tum_pos, tum_rot, points3d_xyz=pts3d_col
+    )
+    assert sim3_info["aligned_to_gt_tum"] is True
+    assert abs(sim3_info["sim3_scale"] - scale_col_to_gt) < 1e-3
+    assert sim3_info["sim3_rmse_m"] < 0.02
+    assert aligned_pts is not None and aligned_pts.shape == (2, 3)
+
+    # Verify projection invariance: camera-frame ray direction of points3D is unchanged
+    p_cam_before = frames_colmap[5].c2w_opencv[:3, :3].T @ (pts3d_col[0] - frames_colmap[5].c2w_opencv[:3, 3])
+    p_cam_after = aligned_frames[5].c2w_opencv[:3, :3].T @ (aligned_pts[0] - aligned_frames[5].c2w_opencv[:3, 3])
+    np.testing.assert_allclose(p_cam_after / scale_col_to_gt, p_cam_before, atol=1e-3)
+
+    # Verify unaligned ingest without gt-tum.txt fails loudly rather than writing corrupted points3D.txt
+    src_dir = _make_synthetic_oxford_source(tmp_path / "unaligned_src")
+    # Shift TLS cloud 500 m away so cameras & TLS do not overlap
+    pts_far = read_pcd_xyz(src_dir / "gt_cloud_merged.pcd") + np.array([500.0, 500.0, 0.0], dtype=np.float32)
+    write_binary_pcd_xyz(src_dir / "gt_cloud_merged.pcd", pts_far)
+    data_root = DataRootManager(tmp_path / "unaligned_root")
+    data_root.init_layout()
+    ingest_op = discover_all_ops().get("native.ingest.oxford_spires")
+    with pytest.raises(RuntimeError, match="does not overlap gt_cloud_merged.pcd"):
+        ingest_op.run(
+            {},
+            ExecutionContext(
+                run_id="unaligned_err",
+                step_id="ingest",
+                data_root=data_root,
+                run_dir=data_root.run_dir("unaligned_err"),
+                params={"source_dir": str(src_dir), "scene_id": "bad"},
+                config_hash="bad00001",
+            ),
+        )
+
+
+def test_contiguous_walkway_selector_and_alpha_zbuffer() -> None:
+    """Verify 20m contiguous 3-cam walkway selection, alpha-gated Z-buffer, and centerline audit."""
+    frames: list[FrameRecord] = []
+    t0 = 1710248200.0
+    fid = 1
+    # 60 m trajectory (0..40 m straight along +X, then sharp 90-deg turn along +Y)
+    for step in range(120):
+        ts = t0 + step * 0.25
+        s = step * 0.5
+        x, y = (s, 0.0) if s <= 40.0 else (40.0, s - 40.0)
+        for cam_i in range(3):
+            c2w = np.eye(4, dtype=np.float64)
+            c2w[:3, 3] = [x, y, 1.5]
+            frames.append(
+                FrameRecord(
+                    image_id=fid,
+                    camera_id=cam_i + 1,
+                    rel_path=f"cam{cam_i}/train_{ts + cam_i * 0.001:.6f}.jpg",
+                    c2w_opencv=c2w,
+                    split="train",
+                )
+            )
+            fid += 1
+
+    # Shuffle frames to mimic arbitrary COLMAP images.bin order
+    rng = np.random.default_rng(42)
+    shuffled = [frames[i] for i in rng.permutation(len(frames))]
+    selected, winfo = select_walkway_frames(shuffled, max_frames=90, walkway_length_m=20.0)
+    assert len(selected) == 90
+    assert winfo["strategy"] == "contiguous_walkway_auto_straightest"
+    assert 18.0 <= winfo["selected_arc_m"] <= 22.0
+    assert winfo["selected_chord_m"] >= 18.0  # picked straight section, not the 90-deg corner
+    assert winfo["camera_counts"]["cam0"] == 30
+    assert winfo["camera_counts"]["cam1"] == 30
+    assert winfo["camera_counts"]["cam2"] == 30
+
+    # Alpha-gated Z-buffer: low-alpha floater at 0.8 m must NOT occlude robot at 2.0 m
+    fg_rgb = np.full((8, 8, 3), [255, 0, 0], dtype=np.uint8)
+    bg_rgb = np.full((8, 8, 3), [0, 0, 255], dtype=np.uint8)
+    fg_d = np.full((8, 8), 2.0, dtype=np.float32)
+    bg_d = np.full((8, 8), 0.8, dtype=np.float32)
+    bg_a = np.full((8, 8), 0.15, dtype=np.float32)  # translucent floater
+    bg_a[:, 4:] = 0.95  # opaque wall on right half
+    comp = zbuffer_composite_frame(fg_rgb, fg_d, bg_rgb, bg_d, bg_alpha=bg_a, min_bg_alpha=0.5)
+    assert tuple(comp[4, 2]) == (255, 0, 0)  # robot visible through translucent floater
+    assert tuple(comp[4, 6]) == (0, 0, 255)  # robot occluded behind opaque closer wall
+
+    # Centerline-following low-alt audit poses
+    wps = [[0.0, 0.0, 0.0], [3.0, 0.5, 0.05], [6.0, 1.5, 0.10]]
+    poses = build_s10_low_altitude_audit_poses(
+        [-2.0, 8.0, -2.0, 4.0],
+        ground_z_m=0.0,
+        camera_height_m=0.45,
+        step_m=2.0,
+        walkway_waypoints_xyz=wps,
+    )
+    assert len(poses) >= 9
+    assert poses[0]["name"].startswith("audit_00_s0.0m_")
+    c2w_last = np.asarray(poses[-1]["c2w_opencv"])
+    assert c2w_last[1, 3] > 0.5  # followed the curved +Y centerline instead of staying on y=0
+

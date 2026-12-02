@@ -19,8 +19,9 @@ steps:
     op: native.ingest.oxford_spires
     params:
       scene_id: oxford_keble_04
-      max_frames: 240
-      roi_margin_m: 4.0
+      max_frames: 360
+      walkway_length_m: 20.0
+      roi_margin_m: 5.0
       hfield_cell_m: 0.05
       obstacle_min_h_m: 0.25
       box_cell_m: 0.40
@@ -32,6 +33,8 @@ steps:
       scene_id: oxford_keble_04
       iterations: 15000
       resolution_scale: 2
+      depth_trunc_m: 15.0
+      mesh_voxel_size_m: 0.04
       collision_source: tls_hfield  # Switch to "gs2d_tsdf" for 2DGS-vs-TLS collision comparison
       audit_cam_height_m: 0.45
       audit_step_m: 1.5

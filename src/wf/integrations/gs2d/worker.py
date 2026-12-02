@@ -43,6 +43,8 @@ def zbuffer_composite_frame(
     min_fg_depth_m: float = 0.05,
     max_fg_depth_m: float = 45.0,
     depth_bias_m: float = 0.02,
+    bg_alpha: np.ndarray | None = None,
+    min_bg_alpha: float = 0.5,
 ) -> np.ndarray:
     """Composite a MuJoCo robot-only foreground pass onto a 2DGS background using metric depth.
 
@@ -55,6 +57,9 @@ def zbuffer_composite_frame(
         min_fg_depth_m: Near clip for valid robot pixels.
         max_fg_depth_m: Far clip separating robot silhouette from empty MuJoCo background.
         depth_bias_m: Small tolerance so wheels touching the ground are never z-fought out.
+        bg_alpha: Optional ``[H, W]`` float 2DGS accumulated opacity in ``[0, 1]``. When
+            provided, translucent floaters/sky (``alpha < min_bg_alpha``) cannot occlude the robot.
+        min_bg_alpha: Minimum 2DGS background opacity required to occlude the foreground robot.
 
     Returns:
         ``[H, W, 3]`` uint8 composited RGB frame.
@@ -67,6 +72,9 @@ def zbuffer_composite_frame(
     if bg_depth is not None:
         bg_d = np.asarray(bg_depth, dtype=np.float32)
         bg_valid = np.isfinite(bg_d) & (bg_d > 0.05)
+        if bg_alpha is not None:
+            bg_a = np.asarray(bg_alpha, dtype=np.float32)
+            bg_valid = bg_valid & np.isfinite(bg_a) & (bg_a >= float(min_bg_alpha))
         fg_wins = valid_fg & ((~bg_valid) | (fg_d <= bg_d + depth_bias_m))
     else:
         fg_wins = valid_fg
@@ -82,18 +90,13 @@ def build_s10_low_altitude_audit_poses(
     camera_height_m: float = 0.45,
     step_m: float = 1.0,
     max_length_m: float = 8.0,
+    walkway_waypoints_xyz: list[list[float]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Generate S10-height (0.45 m) OpenCV ``c2w`` audit poses along the local +X walkway.
+    """Generate S10-height (0.45 m) OpenCV ``c2w`` audit poses along the walkway centerline.
 
     Used right after 2DGS training (before fixing the robot trajectory) to inspect
     ground / wall-corner artifact severity from the robot's true low viewpoint.
     """
-    x_min, x_max, y_min, y_max = [float(v) for v in bounds_xy]
-    x_start = max(0.0, x_min + 0.5)
-    x_end = min(x_start + max_length_m, x_max - 0.5)
-    y_mid = float(np.clip(0.0, y_min + 0.5, y_max - 0.5))
-    z_cam = ground_z_m + camera_height_m
-
     # OpenCV camera frame (+X right, +Y down, +Z forward)
     def _look_yaw(yaw_rad: float, pitch_down_deg: float = 5.0) -> np.ndarray:
         cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
@@ -107,6 +110,39 @@ def build_s10_low_altitude_audit_poses(
         return np.column_stack([right, down, fwd])
 
     poses: list[dict[str, Any]] = []
+    if walkway_waypoints_xyz and len(walkway_waypoints_xyz) >= 2:
+        wps = np.asarray(walkway_waypoints_xyz, dtype=np.float64)
+        diffs = np.linalg.norm(np.diff(wps[:, :2], axis=0), axis=1)
+        arc = np.concatenate([[0.0], np.cumsum(diffs)])
+        total_len = min(float(arc[-1]), max_length_m)
+        sample_s = np.arange(0.0, max(0.1, total_len) + 1e-6, max(step_m, 0.25))
+        for idx, s_val in enumerate(sample_s):
+            x_val = float(np.interp(s_val, arc, wps[:, 0]))
+            y_val = float(np.interp(s_val, arc, wps[:, 1]))
+            z_g = float(np.interp(s_val, arc, wps[:, 2])) if wps.shape[1] >= 3 else ground_z_m
+            s_next = min(float(arc[-1]), s_val + 0.5)
+            s_prev = max(0.0, s_val - 0.5)
+            dx = float(np.interp(s_next, arc, wps[:, 0]) - np.interp(s_prev, arc, wps[:, 0]))
+            dy = float(np.interp(s_next, arc, wps[:, 1]) - np.interp(s_prev, arc, wps[:, 1]))
+            base_yaw = math.atan2(dy, dx) if (dx * dx + dy * dy) > 1e-8 else 0.0
+            for view_name, yaw_deg in (("front", 0.0), ("left_35", 35.0), ("right_35", -35.0)):
+                c2w = np.eye(4, dtype=np.float64)
+                c2w[:3, :3] = _look_yaw(base_yaw + math.radians(yaw_deg))
+                c2w[:3, 3] = [x_val, y_val, z_g + camera_height_m]
+                poses.append(
+                    {
+                        "name": f"audit_{idx:02d}_s{s_val:.1f}m_{view_name}",
+                        "c2w_opencv": c2w.tolist(),
+                    }
+                )
+        return poses
+
+    x_min, x_max, y_min, y_max = [float(v) for v in bounds_xy]
+    x_start = max(0.0, x_min + 0.5)
+    x_end = min(x_start + max_length_m, x_max - 0.5)
+    y_mid = float(np.clip(0.0, y_min + 0.5, y_max - 0.5))
+    z_cam = ground_z_m + camera_height_m
+
     xs = np.arange(x_start, max(x_start + 0.1, x_end) + 1e-6, max(step_m, 0.25))
     for idx, x_val in enumerate(xs):
         for view_name, yaw_deg in (("front", 0.0), ("left_35", 35.0), ("right_35", -35.0)):
@@ -168,8 +204,8 @@ def _render_gs2d_views(
     iteration: int,
     poses_c2w: list[np.ndarray],
     intrinsics: dict[str, float],
-) -> tuple[list[np.ndarray], list[np.ndarray]]:
-    """Render RGB (uint8) + expected metric depth (float32) from a trained 2DGS model."""
+) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
+    """Render RGB (uint8), expected metric depth (float32) & opacity alpha (float32) from 2DGS."""
     sys.path.insert(0, str(gs2d_repo))
     import torch
     from gaussian_renderer import render as gs2d_render
@@ -213,6 +249,7 @@ def _render_gs2d_views(
     proj = _proj_mat()
     rgbs: list[np.ndarray] = []
     depths: list[np.ndarray] = []
+    alphas: list[np.ndarray] = []
     with torch.no_grad():
         for c2w in poses_c2w:
             w2c = np.linalg.inv(np.asarray(c2w, dtype=np.float64))
@@ -226,9 +263,67 @@ def _render_gs2d_views(
                 depth = depth_tensor.squeeze(0).detach().cpu().numpy().astype(np.float32)
             else:
                 depth = np.full((h, w), 50.0, dtype=np.float32)
+            alpha_tensor = out.get("rend_alpha")
+            if alpha_tensor is not None:
+                alpha = alpha_tensor.squeeze(0).detach().cpu().numpy().astype(np.float32)
+            else:
+                alpha = np.ones((h, w), dtype=np.float32)
             rgbs.append(rgb)
             depths.append(depth)
-    return rgbs, depths
+            alphas.append(alpha)
+    return rgbs, depths, alphas
+
+
+def _export_test_view_checks(
+    model_dir: Path,
+    iteration: int,
+    out_checks_dir: Path,
+    max_pairs: int = 6,
+) -> dict[str, Any]:
+    """Compute held-out test PSNR and export side-by-side ``[GT | 2DGS Render]`` PNGs."""
+    test_dir = model_dir / "test" / f"ours_{iteration}"
+    gt_dir = test_dir / "gt"
+    ren_dir = test_dir / "renders"
+    if not (gt_dir.exists() and ren_dir.exists()):
+        return {}
+    try:
+        import imageio.v2 as imageio
+    except ImportError:
+        return {}
+
+    ren_files = sorted(ren_dir.glob("*.png"))
+    psnrs: list[float] = []
+    valid_pairs: list[tuple[Path, Path]] = []
+    for rp in ren_files:
+        gp = gt_dir / rp.name
+        if not gp.exists():
+            continue
+        gt_img = np.asarray(imageio.imread(gp), dtype=np.float32) / 255.0
+        ren_img = np.asarray(imageio.imread(rp), dtype=np.float32) / 255.0
+        if gt_img.shape != ren_img.shape:
+            continue
+        mse = float(np.mean((gt_img - ren_img) ** 2))
+        psnr = 20.0 * math.log10(1.0 / max(math.sqrt(mse), 1e-6))
+        psnrs.append(psnr)
+        valid_pairs.append((gp, rp))
+
+    if not psnrs:
+        return {}
+
+    out_checks_dir.mkdir(parents=True, exist_ok=True)
+    pick = np.linspace(0, len(valid_pairs) - 1, min(len(valid_pairs), max_pairs), dtype=np.int64)
+    for out_i, p_idx in enumerate(pick.tolist()):
+        gp, rp = valid_pairs[p_idx]
+        gt_u8 = np.asarray(imageio.imread(gp), dtype=np.uint8)
+        ren_u8 = np.asarray(imageio.imread(rp), dtype=np.uint8)
+        side = np.concatenate([gt_u8, ren_u8], axis=1)
+        imageio.imwrite(out_checks_dir / f"test_{out_i:02d}_gt_vs_render_{rp.stem}.png", side)
+
+    return {
+        "test_views_evaluated": len(psnrs),
+        "test_psnr_mean_db": round(float(np.mean(psnrs)), 3),
+        "test_psnr_median_db": round(float(np.median(psnrs)), 3),
+    }
 
 
 def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
@@ -297,8 +392,12 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
         "--mesh_res",
         str(int(params.get("mesh_res", 512))),
         "--depth_trunc",
-        str(float(params.get("depth_trunc_m", 12.0))),
+        str(float(params.get("depth_trunc_m", 15.0))),
     ]
+    if params.get("mesh_voxel_size_m") is not None:
+        render_cmd.extend(["--voxel_size", str(float(params["mesh_voxel_size_m"]))])
+    if params.get("mesh_unbounded"):
+        render_cmd.append("--unbounded")
     subprocess.run(render_cmd, check=True)
 
     # Copy canonical splat.ply
@@ -315,7 +414,9 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
         shutil.copy2(raw_dir / "alignment.json", out_dir / "alignment.json")
 
     geom_metrics: dict[str, Any] = {"collision_source_active": collision_source}
-    fuse_ply = model_dir / "train" / f"ours_{iterations}" / "fuse_post.ply"
+    fuse_ply = model_dir / "train" / f"ours_{iterations}" / (
+        "fuse_unbounded_post.ply" if params.get("mesh_unbounded") else "fuse_post.ply"
+    )
     if fuse_ply.exists():
         shutil.copy2(fuse_ply, phys_dir / "collision_2dgs.ply")
         try:
@@ -325,6 +426,7 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
             v = ply["vertex"]
             mesh_xyz = np.column_stack([v["x"], v["y"], v["z"]]).astype(np.float32)
             tls_xyz = np.load(src_tls / "cropped_local.npy")
+            geom_metrics["gs2d_mesh_vertices"] = int(len(mesh_xyz))
             geom_metrics["tls_vs_2dgs_ground"] = compute_tls_vs_cloud_elevation_metrics(tls_xyz, mesh_xyz)
             gs2d_phys_dir = phys_dir / "gs2d_hfield"
             build_hfield_and_boxes_from_cloud(mesh_xyz, out_dir=gs2d_phys_dir)
@@ -338,8 +440,25 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
         shutil.copy2(phys_dir / "terrain_spec_tls.json", phys_dir / "terrain_spec.json")
         active_spec_rel = "physics/terrain_spec.json"
 
-    # 4. Early S10 low-altitude (0.45 m) viewpoint audit BEFORE committing robot routes
+    # 4. Early S10 low-altitude (0.45 m) viewpoint audit + held-out test view PSNR + ingest diagnostics
     run_dir = Path(req["run_dir"])
+    diag_report_dir = run_dir / "report" / "diagnostics"
+    diag_report_dir.mkdir(parents=True, exist_ok=True)
+    for src_diag in (
+        raw_dir / "coverage_bev.png",
+        raw_dir / "alignment.json",
+        raw_dir / "diagnostics" / "tls_reprojection_check.png",
+    ):
+        if src_diag.exists():
+            shutil.copy2(src_diag, diag_report_dir / src_diag.name)
+
+    test_check_metrics = _export_test_view_checks(
+        model_dir,
+        iterations,
+        run_dir / "report" / "demos" / "test_view_checks",
+    )
+    geom_metrics.update(test_check_metrics)
+
     audit_dir = run_dir / "report" / "demos" / "low_alt_audit"
     audit_dir.mkdir(parents=True, exist_ok=True)
     audit_poses = build_s10_low_altitude_audit_poses(
@@ -347,12 +466,13 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
         ground_z_m=float(tls_spec["spawn_xyz"][2]) - 0.45,
         camera_height_m=float(params.get("audit_cam_height_m", 0.45)),
         step_m=float(params.get("audit_step_m", 1.5)),
+        walkway_waypoints_xyz=tls_spec.get("walkway_waypoints_xyz"),
     )
     audit_intr = {"width": 640.0, "height": 480.0, "fx": 360.0, "fy": 360.0, "cx": 320.0, "cy": 240.0}
     try:
         import imageio.v2 as imageio
 
-        rgbs, _ = _render_gs2d_views(
+        rgbs, _, _ = _render_gs2d_views(
             gs2d_repo,
             model_dir,
             iterations,
@@ -366,6 +486,7 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
         geom_metrics["low_alt_audit_error"] = str(exc)
 
     write_json(out_dir / "reconstruct_metrics.json", geom_metrics)
+    write_json(diag_report_dir / "reconstruct_metrics.json", geom_metrics)
 
     bx0, bx1, by0, by1 = tls_spec["bounds_xy"]
     scene_graph = SceneGraphContract(
@@ -452,19 +573,19 @@ def _run_gs2d_composite_demo(req: dict[str, Any]) -> None:
         fg_frames = [np.asarray(f, dtype=np.uint8) for f in fg_reader]
         fg_reader.close()
 
-        bg_tp_rgbs, bg_tp_depths = _render_gs2d_views(
+        bg_tp_rgbs, bg_tp_depths, bg_tp_alphas = _render_gs2d_views(
             gs2d_repo, model_dir, iteration, [m for m in tp_c2w], intr_all["third_person"]
         )
-        bg_front_rgbs, _ = _render_gs2d_views(
+        bg_front_rgbs, _, _ = _render_gs2d_views(
             gs2d_repo, model_dir, iteration, [m for m in front_c2w], intr_all["cam_front"]
         )
 
         comp_tp: list[np.ndarray] = []
         side_by_side: list[np.ndarray] = []
-        for fg_rgb, fg_d, bg_rgb, bg_d, front_rgb in zip(
-            fg_frames, fg_depth_tp, bg_tp_rgbs, bg_tp_depths, bg_front_rgbs, strict=True
+        for fg_rgb, fg_d, bg_rgb, bg_d, bg_a, front_rgb in zip(
+            fg_frames, fg_depth_tp, bg_tp_rgbs, bg_tp_depths, bg_tp_alphas, bg_front_rgbs, strict=True
         ):
-            merged = zbuffer_composite_frame(fg_rgb, fg_d, bg_rgb, bg_d)
+            merged = zbuffer_composite_frame(fg_rgb, fg_d, bg_rgb, bg_d, bg_alpha=bg_a)
             comp_tp.append(merged)
             side_by_side.append(np.concatenate([merged, front_rgb], axis=1))
 

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Download Oxford Spires Keble College 04 source files (~2.7 GB) into $WM_DATA_ROOT.
 
-Downloads the two official artifacts from ``ori-drs/oxford_spires_dataset`` on
+Downloads the official artifacts from ``ori-drs/oxford_spires_dataset`` on
 Hugging Face:
   1. ``novel_view_synthesis_benchmark/training_data/nvs_keble_04.zip``
   2. ``reconstruction_benchmark/2024-03-12-keble-college-04/gt_cloud_merged.pcd``
+  3. ``sequences/2024-03-12-keble-college-04/processed/trajectory/gt-tum.txt`` (centimetre-accurate TLS-frame GT trajectory for Sim(3) metric alignment)
 
 Supports HTTP Range resume and ``HF_ENDPOINT`` mirror override (e.g.,
 ``export HF_ENDPOINT=https://hf-mirror.com``).
@@ -23,6 +24,7 @@ HF_DATASET_REPO = "ori-drs/oxford_spires_dataset"
 DEFAULT_FILES: dict[str, str] = {
     "nvs_keble_04.zip": "novel_view_synthesis_benchmark/training_data/nvs_keble_04.zip",
     "gt_cloud_merged.pcd": "reconstruction_benchmark/2024-03-12-keble-college-04/gt_cloud_merged.pcd",
+    "gt-tum.txt": "sequences/2024-03-12-keble-college-04/processed/trajectory/gt-tum.txt",
 }
 
 

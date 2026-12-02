@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import zlib
@@ -420,9 +421,55 @@ def _load_colmap_binary(sparse_dir: Path) -> tuple[dict[int, CameraModel], list[
     return cameras, frames
 
 
+def _load_colmap_points3d_text(sparse_dir: Path) -> tuple[np.ndarray, np.ndarray] | None:
+    """Parse COLMAP ``points3D.txt`` into ``(xyz [N,3], rgb [N,3])``."""
+    pt_txt = sparse_dir / "points3D.txt"
+    if not pt_txt.exists():
+        return None
+    xyz_list: list[list[float]] = []
+    rgb_list: list[list[int]] = []
+    for line in pt_txt.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        toks = line.split()
+        if len(toks) < 7:
+            continue
+        xyz_list.append([float(toks[1]), float(toks[2]), float(toks[3])])
+        rgb_list.append([int(toks[4]), int(toks[5]), int(toks[6])])
+    if not xyz_list:
+        return None
+    return np.asarray(xyz_list, dtype=np.float64), np.asarray(rgb_list, dtype=np.uint8)
+
+
+def _load_colmap_points3d_binary(sparse_dir: Path) -> tuple[np.ndarray, np.ndarray] | None:
+    """Parse COLMAP binary ``points3D.bin`` into ``(xyz [N,3], rgb [N,3])``."""
+    pt_bin = sparse_dir / "points3D.bin"
+    if not pt_bin.exists():
+        return None
+    xyz_list: list[tuple[float, float, float]] = []
+    rgb_list: list[tuple[int, int, int]] = []
+    with pt_bin.open("rb") as fh:
+        hdr = fh.read(8)
+        if len(hdr) < 8:
+            return None
+        num_pts = struct.unpack("<Q", hdr)[0]
+        for _ in range(num_pts):
+            rec = fh.read(51)
+            if len(rec) < 51:
+                break
+            _, x, y, z, r, g, b, _, track_len = struct.unpack("<QdddBBBdQ", rec)
+            fh.seek(track_len * 8, os.SEEK_CUR)
+            xyz_list.append((x, y, z))
+            rgb_list.append((r, g, b))
+    if not xyz_list:
+        return None
+    return np.asarray(xyz_list, dtype=np.float64), np.asarray(rgb_list, dtype=np.uint8)
+
+
 def _discover_nvs_root_and_load(
     nvs_dir: Path,
-) -> tuple[Path, dict[int, CameraModel], list[FrameRecord]] | None:
+) -> tuple[Path, dict[int, CameraModel], list[FrameRecord], tuple[np.ndarray, np.ndarray] | None] | None:
     """Recursively locate Oxford Spires ``transforms_*.json`` or COLMAP ``sparse/0`` inside ``nvs_dir``."""
     # 1. Check for Nerfstudio / Oxford Spires transforms JSON up to 3 levels deep
     cand_dirs = [nvs_dir]
@@ -432,21 +479,25 @@ def _discover_nvs_root_and_load(
     for d in cand_dirs:
         parsed = _load_transforms_json(d)
         if parsed is not None:
-            return d, parsed[0], parsed[1]
+            return d, parsed[0], parsed[1], None
 
     # 2. Check for COLMAP cameras.txt or cameras.bin anywhere inside nvs_dir
-    for pat, loader in (("cameras.txt", _load_colmap_text), ("cameras.bin", _load_colmap_binary)):
+    for pat, loader, pt_loader in (
+        ("cameras.txt", _load_colmap_text, _load_colmap_points3d_text),
+        ("cameras.bin", _load_colmap_binary, _load_colmap_points3d_binary),
+    ):
         for cam_file in sorted(nvs_dir.rglob(pat)):
             sparse_dir = cam_file.parent
             parsed = loader(sparse_dir)
             if parsed is not None:
+                pts3d = pt_loader(sparse_dir)
                 # Resolve image root (parent of sparse/ or colmap/)
                 img_root = sparse_dir
                 for parent in (sparse_dir.parent, sparse_dir.parent.parent, sparse_dir.parent.parent.parent, nvs_dir):
                     if (parent / "images").exists() or (parent / "images_train_eval").exists():
                         img_root = parent
                         break
-                return img_root, parsed[0], parsed[1]
+                return img_root, parsed[0], parsed[1], pts3d
     return None
 
 
@@ -458,7 +509,8 @@ def _undistort_image_to_pinhole(
 ) -> CameraModel:
     """Undistort fisheye/radial image to ``PINHOLE`` (or copy directly if already pinhole)."""
     dst_img.parent.mkdir(parents=True, exist_ok=True)
-    if cam.model == "PINHOLE":
+    has_distortion = len(cam.params) >= 8 and any(abs(v) > 1e-8 for v in cam.params[4:8])
+    if cam.model == "PINHOLE" or not has_distortion:
         if src_img.exists():
             shutil.copy2(src_img, dst_img)
         return CameraModel(cam.camera_id, "PINHOLE", cam.width, cam.height, cam.params[:4])
@@ -483,12 +535,17 @@ def _undistort_image_to_pinhole(
         new_k = cv2.fisheye.estimateNewCameraMatrixForUndistortRectify(
             k_mat, d_vec, (w, h), np.eye(3), balance=0.0, fov_scale=fov_scale
         )
+        # Center principal point so 2DGS (which assumes cx=w/2, cy=h/2) has zero pixel shift
+        new_k[0, 2] = 0.5 * w
+        new_k[1, 2] = 0.5 * h
         map1, map2 = cv2.fisheye.initUndistortRectifyMap(
             k_mat, d_vec, np.eye(3), new_k, (w, h), cv2.CV_16SC2
         )
     else:
         d_vec = np.array(cam.params[4:8], dtype=np.float64)
         new_k, _ = cv2.getOptimalNewCameraMatrix(k_mat, d_vec, (w, h), alpha=0.0)
+        new_k[0, 2] = 0.5 * w
+        new_k[1, 2] = 0.5 * h
         map1, map2 = cv2.initUndistortRectifyMap(k_mat, d_vec, None, new_k, (w, h), cv2.CV_16SC2)
 
     rect = cv2.remap(img, map1, map2, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
@@ -507,6 +564,8 @@ def _write_colmap_text(
     cameras: dict[int, CameraModel],
     frames: list[FrameRecord],
     points_xyz: np.ndarray,
+    points_rgb: np.ndarray | None = None,
+    max_points: int = 60000,
 ) -> None:
     """Write 2DGS-compatible COLMAP text files (``cameras.txt``, ``images.txt``, ``points3D.txt``)."""
     sparse_dir.mkdir(parents=True, exist_ok=True)
@@ -531,15 +590,328 @@ def _write_colmap_text(
         img_lines.append("")
     (sparse_dir / "images.txt").write_text("\n".join(img_lines) + "\n", encoding="utf-8")
 
-    # Subsample up to 40k TLS points as COLMAP sparse initialization for 2DGS
-    pts = np.asarray(points_xyz, dtype=np.float64)
-    if len(pts) > 40000:
-        stride = max(1, len(pts) // 40000)
-        pts = pts[::stride][:40000]
+    # Subsample up to max_points aligned metric 3D points as COLMAP sparse initialization for 2DGS
+    pts = np.asarray(points_xyz, dtype=np.float64).reshape(-1, 3)
+    rgb = (
+        np.asarray(points_rgb, dtype=np.uint8).reshape(-1, 3)
+        if points_rgb is not None and len(points_rgb) == len(pts)
+        else np.full((len(pts), 3), 140, dtype=np.uint8)
+    )
+    if len(pts) > max_points:
+        idx_sub = np.linspace(0, len(pts) - 1, max_points, dtype=np.int64)
+        pts = pts[idx_sub]
+        rgb = rgb[idx_sub]
     pt_lines = ["# 3D point list with one line of data per point:", "#   POINT3D_ID, X, Y, Z, R, G, B, ERROR, TRACK[]"]
-    for idx, p in enumerate(pts, start=1):
-        pt_lines.append(f"{idx} {p[0]:.5f} {p[1]:.5f} {p[2]:.5f} 140 140 140 0.0")
+    for idx, (p, c) in enumerate(zip(pts, rgb, strict=True), start=1):
+        pt_lines.append(f"{idx} {p[0]:.5f} {p[1]:.5f} {p[2]:.5f} {int(c[0])} {int(c[1])} {int(c[2])} 0.0")
     (sparse_dir / "points3D.txt").write_text("\n".join(pt_lines) + "\n", encoding="utf-8")
+
+
+# =============================================================================
+# Oxford Spires GT-TUM Metric Sim(3) Alignment & Contiguous Walkway Selector
+# =============================================================================
+
+# Official Oxford Spires Frontier sensor extrinsics (ori-drs/oxford_spires_dataset/configs/sensor.yaml)
+# Each entry is [tx, ty, tz, qx, qy, qz, qw]
+_OXFORD_T_BASE_LIDAR_TQ = [0.0, 0.0, 0.124, 0.0, 0.0, 1.0, 0.0]
+_OXFORD_T_CAM_LIDAR_TQ: dict[str, list[float]] = {
+    "cam0": [
+        0.00035060884033447846,
+        -0.079574053851818,
+        -0.053826061545697405,
+        0.5034725628949727,
+        0.5003337192107279,
+        -0.4947539264483171,
+        0.5013981452864594,
+    ],
+    "cam1": [
+        3.388762063794015e-05,
+        -0.07994358595369325,
+        -0.05600121569499821,
+        0.005222551021921984,
+        0.7078744176660065,
+        -0.7063115244548896,
+        0.0032502610734581453,
+    ],
+    "cam2": [
+        -0.0006070783260079121,
+        -0.07992015242752262,
+        -0.054798558347406996,
+        0.7066174394729171,
+        -0.001174547005383393,
+        0.0015977924498378243,
+        0.7075930057111628,
+    ],
+}
+
+_TS_PATTERN = re.compile(r"(?<!\d)(\d{9,11}\.\d+)(?!\d)")
+_CAM_PATTERN = re.compile(r"cam([012])", re.IGNORECASE)
+
+
+def _tq_xyzw_to_se3(tq: list[float]) -> np.ndarray:
+    """Convert ``[tx, ty, tz, qx, qy, qz, qw]`` to a 4x4 SE(3) matrix."""
+    tx, ty, tz, qx, qy, qz, qw = [float(v) for v in tq]
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = qvec_wxyz_to_rotmat(np.array([qw, qx, qy, qz], dtype=np.float64))
+    mat[:3, 3] = [tx, ty, tz]
+    return mat
+
+
+def _oxford_base_to_cam_offsets() -> dict[str, np.ndarray]:
+    """Compute ``t_base_cam`` (camera origin in Frontier ``base`` frame) for cam0/cam1/cam2."""
+    t_base_lidar = _tq_xyzw_to_se3(_OXFORD_T_BASE_LIDAR_TQ)
+    out: dict[str, np.ndarray] = {}
+    for label, tq in _OXFORD_T_CAM_LIDAR_TQ.items():
+        t_cam_lidar = _tq_xyzw_to_se3(tq)
+        t_base_cam = t_base_lidar @ np.linalg.inv(t_cam_lidar)
+        out[label] = t_base_cam[:3, 3].copy()
+    return out
+
+
+def extract_timestamp_and_cam(rel_path: str) -> tuple[float | None, str | None]:
+    """Extract Unix timestamp (seconds) and camera label (``cam0``/``cam1``/``cam2``) from filename."""
+    m_ts = _TS_PATTERN.search(Path(rel_path).stem)
+    ts = float(m_ts.group(1)) if m_ts else None
+    m_cam = _CAM_PATTERN.search(rel_path)
+    cam = f"cam{m_cam.group(1)}" if m_cam else None
+    return ts, cam
+
+
+def read_tum_trajectory(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Read a TUM trajectory file (``timestamp tx ty tz qx qy qz qw``) sorted by timestamp."""
+    rows: list[list[float]] = []
+    for line in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        toks = line.split()
+        if len(toks) < 8:
+            continue
+        rows.append([float(v) for v in toks[:8]])
+    if not rows:
+        return np.zeros(0, dtype=np.float64), np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3, 3), dtype=np.float64)
+    arr = np.asarray(rows, dtype=np.float64)
+    order = np.argsort(arr[:, 0])
+    arr = arr[order]
+    ts = arr[:, 0]
+    pos = arr[:, 1:4]
+    rots = np.empty((len(arr), 3, 3), dtype=np.float64)
+    for i in range(len(arr)):
+        qx, qy, qz, qw = arr[i, 4:8]
+        rots[i] = qvec_wxyz_to_rotmat(np.array([qw, qx, qy, qz], dtype=np.float64))
+    return ts, pos, rots
+
+
+def align_frames_to_gt_tum(
+    frames: list[FrameRecord],
+    tum_ts: np.ndarray,
+    tum_pos: np.ndarray,
+    tum_rot: np.ndarray,
+    max_dt_s: float = 0.05,
+    points3d_xyz: np.ndarray | None = None,
+) -> tuple[list[FrameRecord], np.ndarray | None, dict[str, Any]]:
+    """Align raw COLMAP/NVS frames (and optional ``points3D``) to TLS metric GT via Umeyama Sim(3)."""
+    if len(tum_ts) < 3 or len(frames) < 3:
+        raise ValueError("Need >=3 GT TUM poses and >=3 camera frames for Sim(3) alignment.")
+
+    cam_offsets = _oxford_base_to_cam_offsets()
+    default_off = cam_offsets["cam0"]
+
+    src_pts: list[np.ndarray] = []
+    dst_pts: list[np.ndarray] = []
+    for fr in frames:
+        ts, cam_lbl = extract_timestamp_and_cam(fr.rel_path)
+        if ts is None:
+            continue
+        idx = int(np.searchsorted(tum_ts, ts))
+        best_j = -1
+        best_dt = max_dt_s + 1.0
+        for cand in (idx - 1, idx):
+            if 0 <= cand < len(tum_ts):
+                dt = abs(float(tum_ts[cand]) - ts)
+                if dt < best_dt:
+                    best_dt = dt
+                    best_j = cand
+        if best_j >= 0 and best_dt <= max_dt_s:
+            off = cam_offsets.get(cam_lbl or "cam0", default_off)
+            p_gt = tum_pos[best_j] + tum_rot[best_j] @ off
+            src_pts.append(fr.c2w_opencv[:3, 3].copy())
+            dst_pts.append(p_gt)
+
+    if len(src_pts) < 3:
+        raise RuntimeError(
+            f"Only matched {len(src_pts)} frames to gt-tum.txt (max_dt={max_dt_s}s). "
+            "Verify that gt-tum.txt belongs to the same Oxford Spires sequence as nvs_keble_04.zip."
+        )
+
+    src_arr = np.asarray(src_pts, dtype=np.float64)
+    dst_arr = np.asarray(dst_pts, dtype=np.float64)
+
+    scale, rot, trans = estimate_sim3_umeyama(src_arr, dst_arr)
+    pred = scale * (src_arr @ rot.T) + trans
+    errs = np.linalg.norm(pred - dst_arr, axis=1)
+
+    # 1-pass robust outlier trimming if enough matched poses exist
+    inlier_mask = np.ones(len(errs), dtype=bool)
+    if len(errs) >= 20:
+        med_err = float(np.median(errs))
+        thresh = max(0.35, 2.5 * med_err)
+        cand_mask = errs <= thresh
+        if int(cand_mask.sum()) >= max(10, int(0.6 * len(errs))):
+            inlier_mask = cand_mask
+            scale, rot, trans = estimate_sim3_umeyama(src_arr[inlier_mask], dst_arr[inlier_mask])
+            pred = scale * (src_arr @ rot.T) + trans
+            errs = np.linalg.norm(pred - dst_arr, axis=1)
+
+    inlier_errs = errs[inlier_mask]
+    aligned_frames: list[FrameRecord] = []
+    for fr in frames:
+        c2w_new = np.eye(4, dtype=np.float64)
+        c2w_new[:3, :3] = rot @ fr.c2w_opencv[:3, :3]
+        c2w_new[:3, 3] = scale * (rot @ fr.c2w_opencv[:3, 3]) + trans
+        aligned_frames.append(
+            FrameRecord(
+                image_id=fr.image_id,
+                camera_id=fr.camera_id,
+                rel_path=fr.rel_path,
+                c2w_opencv=c2w_new,
+                split=fr.split,
+            )
+        )
+
+    aligned_pts3d = None
+    if points3d_xyz is not None and len(points3d_xyz) > 0:
+        aligned_pts3d = (scale * (np.asarray(points3d_xyz, dtype=np.float64) @ rot.T) + trans).astype(np.float64)
+
+    info = {
+        "aligned_to_gt_tum": True,
+        "num_matched_frames": int(len(src_arr)),
+        "num_inlier_frames": int(inlier_mask.sum()),
+        "sim3_scale": round(float(scale), 6),
+        "sim3_rotation": rot.tolist(),
+        "sim3_translation": trans.tolist(),
+        "sim3_rmse_m": round(float(np.sqrt(np.mean(inlier_errs * inlier_errs))), 5),
+        "sim3_median_err_m": round(float(np.median(inlier_errs)), 5),
+        "sim3_p95_err_m": round(float(np.percentile(inlier_errs, 95)), 5),
+    }
+    return aligned_frames, aligned_pts3d, info
+
+
+def select_walkway_frames(
+    frames: list[FrameRecord],
+    max_frames: int = 360,
+    walkway_length_m: float = 20.0,
+    walkway_start_frac: float | None = None,
+    roi_xy_bounds: list[float] | None = None,
+) -> tuple[list[FrameRecord], dict[str, Any]]:
+    """Select a dense, chronologically ordered contiguous courtyard walkway slice across all cameras.
+
+    Prevents sparse random striding across a 100+ m sequence by isolating a single
+    walkway segment of length ``walkway_length_m`` (preserving balanced cam0/cam1/cam2
+    views) so 2DGS has dense multi-view overlap and ``+X`` follows the true path.
+    """
+    if not frames:
+        return [], {"strategy": "empty"}
+
+    # 1. Explicit world-XY ROI filter if provided
+    if roi_xy_bounds is not None and len(roi_xy_bounds) == 4:
+        x0, x1, y0, y1 = [float(v) for v in roi_xy_bounds]
+        pool = [
+            fr
+            for fr in frames
+            if (x0 <= fr.c2w_opencv[0, 3] <= x1 and y0 <= fr.c2w_opencv[1, 3] <= y1)
+        ]
+    else:
+        pool = list(frames)
+
+    if not pool:
+        return [], {"strategy": "roi_empty"}
+
+    # 2. Sort chronologically by parsed timestamp when available
+    parsed_meta = [(fr, *extract_timestamp_and_cam(fr.rel_path)) for fr in pool]
+    has_ts = sum(1 for _, ts, _ in parsed_meta if ts is not None) >= max(3, int(0.8 * len(pool)))
+    if has_ts:
+        parsed_meta.sort(key=lambda item: (item[1] if item[1] is not None else float("inf"), item[0].rel_path))
+
+    # 3. Extract contiguous walkway window of length walkway_length_m along primary trajectory
+    sel_meta = parsed_meta
+    win_info: dict[str, Any] = {"strategy": "all_frames", "has_timestamps": has_ts}
+    if roi_xy_bounds is None and walkway_length_m > 0.0 and len(parsed_meta) >= 6:
+        # Use cam0 as backbone if well-populated, else all frames
+        cam0_items = [it for it in parsed_meta if it[2] == "cam0" and it[1] is not None]
+        backbone = cam0_items if len(cam0_items) >= 10 else parsed_meta
+        pos_bb = np.asarray([it[0].c2w_opencv[:3, 3] for it in backbone], dtype=np.float64)
+        diffs = np.linalg.norm(np.diff(pos_bb[:, :2], axis=0), axis=1)
+        arc = np.concatenate([[0.0], np.cumsum(diffs)])
+        total_arc = float(arc[-1])
+        win_info["total_trajectory_arc_m"] = round(total_arc, 3)
+
+        if total_arc > walkway_length_m * 1.15:
+            best_i0, best_i1 = 0, len(backbone) - 1
+            if walkway_start_frac is not None:
+                s0 = float(np.clip(walkway_start_frac, 0.0, 1.0)) * max(0.0, total_arc - walkway_length_m)
+                best_i0 = int(np.searchsorted(arc, s0))
+                best_i1 = int(np.searchsorted(arc, s0 + walkway_length_m))
+                best_i1 = min(best_i1, len(backbone) - 1)
+                win_info["strategy"] = "contiguous_walkway_fixed_frac"
+            else:
+                # Auto-pick the straightest, densest walkway_length_m segment
+                best_score = -1.0
+                step_i = max(1, len(backbone) // 60)
+                for i0 in range(0, len(backbone) - 2, step_i):
+                    target_s = arc[i0] + walkway_length_m
+                    if target_s > total_arc:
+                        break
+                    i1 = min(int(np.searchsorted(arc, target_s)), len(backbone) - 1)
+                    if i1 <= i0 + 3:
+                        continue
+                    seg_arc = max(float(arc[i1] - arc[i0]), 1e-6)
+                    chord = float(np.linalg.norm(pos_bb[i1, :2] - pos_bb[i0, :2]))
+                    straightness = chord / seg_arc
+                    # Favor straight, densely sampled walkway corridors
+                    score = (straightness ** 1.5) * math.sqrt(float(i1 - i0 + 1))
+                    if score > best_score:
+                        best_score = score
+                        best_i0, best_i1 = i0, i1
+                win_info["strategy"] = "contiguous_walkway_auto_straightest"
+
+            if has_ts and backbone[best_i0][1] is not None and backbone[best_i1][1] is not None:
+                t0, t1 = float(backbone[best_i0][1]), float(backbone[best_i1][1])
+                sel_meta = [it for it in parsed_meta if it[1] is not None and t0 - 0.1 <= it[1] <= t1 + 0.1]
+                win_info["window_t_start"] = round(t0, 3)
+                win_info["window_t_end"] = round(t1, 3)
+            else:
+                sel_meta = backbone[best_i0 : best_i1 + 1]
+            win_info["selected_arc_m"] = round(float(arc[best_i1] - arc[best_i0]), 3)
+            win_info["selected_chord_m"] = round(float(np.linalg.norm(pos_bb[best_i1, :2] - pos_bb[best_i0, :2])), 3)
+
+    # 4. Per-camera balanced temporal subsampling if above max_frames
+    if len(sel_meta) > max_frames:
+        by_cam: dict[str, list[tuple[FrameRecord, float | None, str | None]]] = {}
+        for it in sel_meta:
+            key = it[2] or f"cid_{it[0].camera_id}"
+            by_cam.setdefault(key, []).append(it)
+        n_cams = max(1, len(by_cam))
+        per_cam_cap = max(1, max_frames // n_cams)
+        kept: list[tuple[FrameRecord, float | None, str | None]] = []
+        for cam_items in by_cam.values():
+            if len(cam_items) <= per_cam_cap:
+                kept.extend(cam_items)
+            else:
+                idxs = np.linspace(0, len(cam_items) - 1, per_cam_cap, dtype=np.int64)
+                kept.extend(cam_items[int(k)] for k in idxs)
+        if has_ts:
+            kept.sort(key=lambda item: (item[1] if item[1] is not None else float("inf"), item[0].rel_path))
+        sel_meta = kept[:max_frames]
+
+    selected_frames = [it[0] for it in sel_meta]
+    cam_counts: dict[str, int] = {}
+    for _, _, cl in sel_meta:
+        k = cl or "unknown"
+        cam_counts[k] = cam_counts.get(k, 0) + 1
+    win_info["num_selected"] = len(selected_frames)
+    win_info["camera_counts"] = cam_counts
+    return selected_frames, win_info
 
 
 # =============================================================================
@@ -558,21 +930,50 @@ def compute_local_walkway_transform(
     cam_positions = np.asarray(cam_positions, dtype=np.float64)
     tls_xyz = np.asarray(tls_xyz, dtype=np.float64)
 
-    # 1. Ground plane normal from lowest 25% of TLS points near camera trajectory
-    z_thresh = float(np.percentile(tls_xyz[:, 2], 25))
-    ground_pts = tls_xyz[tls_xyz[:, 2] <= z_thresh + 0.15]
-    if len(ground_pts) < 10:
-        ground_pts = tls_xyz
+    # 1. Corridor-filtered ground plane fitting (avoids bias from tall gothic courtyard walls/roofs)
+    ground_pts = tls_xyz
+    if len(cam_positions) > 0 and len(tls_xyz) >= 30:
+        z_cam_med = float(np.median(cam_positions[:, 2]))
+        # Subsample camera positions to at most 64 waypoints for fast horizontal corridor distance
+        cam_sub = cam_positions[np.linspace(0, len(cam_positions) - 1, min(len(cam_positions), 64), dtype=np.int64)]
+        tls_sub = tls_xyz[:: max(1, len(tls_xyz) // 40000)]
+        # Ground underneath handheld/backpack rig lies ~0.5..2.4 m below camera height
+        z_band = (tls_sub[:, 2] >= z_cam_med - 2.4) & (tls_sub[:, 2] <= z_cam_med - 0.5)
+        band_pts = tls_sub[z_band]
+        if len(band_pts) >= 20:
+            d2 = np.min(
+                (band_pts[:, None, 0] - cam_sub[None, :, 0]) ** 2
+                + (band_pts[:, None, 1] - cam_sub[None, :, 1]) ** 2,
+                axis=1,
+            )
+            near = band_pts[d2 <= 2.5 * 2.5]
+            if len(near) >= 20:
+                z_lo = float(np.percentile(near[:, 2], 35))
+                cand = near[near[:, 2] <= z_lo + 0.15]
+                if len(cand) >= 15:
+                    ground_pts = cand
+
+    if ground_pts is tls_xyz:
+        z_thresh = float(np.percentile(tls_xyz[:, 2], 25))
+        cand = tls_xyz[tls_xyz[:, 2] <= z_thresh + 0.15]
+        ground_pts = cand if len(cand) >= 10 else tls_xyz
+
     g_mean = ground_pts.mean(axis=0)
     _, _, vt = np.linalg.svd(ground_pts - g_mean, full_matrices=False)
     z_axis = vt[2]
     if z_axis[2] < 0:
         z_axis = -z_axis
     z_axis = z_axis / np.linalg.norm(z_axis)
+    # Guard against wall-biased plane fit: TLS is already gravity-levelled, so clamp if tilt > 10 deg
+    if float(np.dot(z_axis, np.array([0.0, 0.0, 1.0]))) < math.cos(math.radians(10.0)):
+        z_axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
 
-    # 2. Walkway forward direction (+X) from camera trajectory start -> end projected onto ground
+    # 2. Walkway forward direction (+X) from chronological start -> ~8 m ahead (or end)
     if len(cam_positions) >= 2:
-        disp = cam_positions[-1] - cam_positions[0]
+        dists_from_start = np.linalg.norm(cam_positions[:, :2] - cam_positions[0, :2], axis=1)
+        far_idxs = np.where(dists_from_start >= 8.0)[0]
+        target_idx = int(far_idxs[0]) if len(far_idxs) > 0 else (len(cam_positions) - 1)
+        disp = cam_positions[target_idx] - cam_positions[0]
     else:
         disp = np.array([1.0, 0.0, 0.0], dtype=np.float64)
     disp_proj = disp - np.dot(disp, z_axis) * z_axis
@@ -608,6 +1009,99 @@ def compute_local_walkway_transform(
         "T_local_world": mat.tolist(),
     }
     return mat, info
+
+
+def _colorize_and_save_tls_reprojection_check(
+    pts_local: np.ndarray,
+    frames: list[FrameRecord],
+    pinhole_cams: dict[int, CameraModel],
+    images_dir: Path,
+    diag_png: Path,
+) -> np.ndarray:
+    """Project aligned ``pts_local`` into sample undistorted images for RGB init & visual alignment proof.
+
+    Returns ``[N, 3]`` uint8 RGB colors for ``pts_local`` (neutral gray where unseen or if cv2 absent)
+    and saves a 2x2 TLS-overlay verification sheet to ``diag_png``.
+    """
+    n_pts = len(pts_local)
+    rgb_out = np.full((n_pts, 3), 140, dtype=np.uint8)
+    if n_pts == 0 or not frames:
+        return rgb_out
+    try:
+        import cv2
+    except ImportError:
+        return rgb_out
+
+    # Pick up to 16 evenly spaced frames for fast RGB projection, and 4 for the 2x2 overlay sheet
+    sample_idxs = np.linspace(0, len(frames) - 1, min(len(frames), 16), dtype=np.int64)
+    overlay_set = set(sample_idxs[np.linspace(0, len(sample_idxs) - 1, min(len(sample_idxs), 4), dtype=np.int64)].tolist())
+    best_depth = np.full(n_pts, np.inf, dtype=np.float32)
+    pts64 = np.asarray(pts_local, dtype=np.float64)
+    tiles: list[np.ndarray] = []
+
+    for f_idx in sample_idxs.tolist():
+        fr = frames[f_idx]
+        img_path = images_dir / fr.rel_path
+        img_bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+        if img_bgr is None:
+            continue
+        h, w = img_bgr.shape[:2]
+        cam = pinhole_cams[fr.camera_id]
+        fx, fy, cx, cy = cam.params[:4]
+        r_wc = fr.c2w_opencv[:3, :3]
+        t_wc = fr.c2w_opencv[:3, 3]
+        p_cam = (pts64 - t_wc) @ r_wc  # world -> camera OpenCV (+Z forward)
+        z = p_cam[:, 2]
+        valid = (z > 0.6) & (z < 22.0)
+        if not np.any(valid):
+            continue
+        v_idx = np.where(valid)[0]
+        u = fx * (p_cam[v_idx, 0] / z[v_idx]) + cx
+        v = fy * (p_cam[v_idx, 1] / z[v_idx]) + cy
+        in_img = (u >= 0.0) & (u < w - 1.0) & (v >= 0.0) & (v < h - 1.0)
+        if not np.any(in_img):
+            continue
+        v_idx = v_idx[in_img]
+        ui = np.round(u[in_img]).astype(np.int32)
+        vi = np.round(v[in_img]).astype(np.int32)
+        zv = z[v_idx].astype(np.float32)
+
+        closer = zv < best_depth[v_idx]
+        if np.any(closer):
+            c_idx = v_idx[closer]
+            best_depth[c_idx] = zv[closer]
+            bgr = img_bgr[vi[closer], ui[closer]]
+            rgb_out[c_idx] = bgr[:, ::-1]
+
+        if f_idx in overlay_set:
+            canvas = img_bgr.copy()
+            # Color projected TLS dots by local height z (blue=ground -> green -> red=walls)
+            z_loc = pts_local[v_idx, 2]
+            z_norm = np.clip((z_loc + 0.2) / 3.0, 0.0, 1.0)
+            stride = max(1, len(v_idx) // 6000)
+            for px, py, zn in zip(ui[::stride].tolist(), vi[::stride].tolist(), z_norm[::stride].tolist(), strict=True):
+                color = (int(255 * (1.0 - zn)), int(220 * (1.0 - abs(2.0 * zn - 1.0))), int(255 * zn))
+                cv2.circle(canvas, (px, py), 1, color, -1)
+            cv2.putText(
+                canvas,
+                f"#{fr.image_id} {fr.rel_path} (n={len(v_idx)})",
+                (12, 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (0, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            tiles.append(cv2.resize(canvas, (640, 480), interpolation=cv2.INTER_AREA))
+
+    if tiles:
+        while len(tiles) < 4:
+            tiles.append(np.zeros_like(tiles[0]))
+        grid = np.vstack([np.hstack([tiles[0], tiles[1]]), np.hstack([tiles[2], tiles[3]])])
+        diag_png.parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(diag_png), grid)
+
+    return rgb_out
 
 
 def build_hfield_and_boxes_from_cloud(
@@ -825,7 +1319,7 @@ class OxfordSpiresIngestOp(BaseOperator):
                 "Run: python scripts/fetch_oxford_spires_keble04.py"
             )
 
-        # 1. Recursively locate cameras & frames (transforms*.json or COLMAP .txt/.bin)
+        # 1. Recursively locate cameras, frames & optional COLMAP sparse points3D
         discovered = _discover_nvs_root_and_load(nvs_dir)
         if discovered is None:
             top_entries = sorted(p.name for p in nvs_dir.iterdir())[:20]
@@ -833,33 +1327,57 @@ class OxfordSpiresIngestOp(BaseOperator):
                 f"No transforms_*.json or COLMAP cameras.txt/cameras.bin found under {nvs_dir}. "
                 f"Top-level entries: {top_entries}"
             )
-        nvs_root, cameras, all_frames = discovered
+        nvs_root, cameras, all_frames, colmap_pts3d = discovered
+        colmap_pts_w = colmap_pts3d[0] if colmap_pts3d is not None else None
+        colmap_rgb = colmap_pts3d[1] if colmap_pts3d is not None else None
 
-        # Optional frame subsampling / walkway slice
-        max_frames = int(params.get("max_frames", 240))
-        roi_margin_m = float(params.get("roi_margin_m", 4.0))
+        # 1b. Align raw COLMAP/NVS frames to TLS metric world via gt-tum.txt (Umeyama Sim(3))
+        gt_tum_hint = params.get("gt_tum_path")
+        gt_tum_path: Path | None = Path(str(gt_tum_hint)).expanduser().resolve() if gt_tum_hint else None
+        if gt_tum_path is None:
+            for cand in (
+                source_dir / "gt-tum.txt",
+                nvs_dir / "gt-tum.txt",
+                nvs_root / "gt-tum.txt",
+            ):
+                if cand.exists():
+                    gt_tum_path = cand
+                    break
+        sim3_info: dict[str, Any] = {"aligned_to_gt_tum": False}
+        if gt_tum_path is not None and gt_tum_path.exists():
+            tum_ts, tum_pos, tum_rot = read_tum_trajectory(gt_tum_path)
+            if len(tum_ts) >= 3:
+                all_frames, colmap_pts_w, sim3_info = align_frames_to_gt_tum(
+                    all_frames,
+                    tum_ts,
+                    tum_pos,
+                    tum_rot,
+                    max_dt_s=float(params.get("gt_tum_max_dt_s", 0.05)),
+                    points3d_xyz=colmap_pts_w,
+                )
+                sim3_info["gt_tum_path"] = str(gt_tum_path)
+
+        # 2. Select a dense, chronologically ordered contiguous walkway segment
+        max_frames = int(params.get("max_frames", 360))
+        roi_margin_m = float(params.get("roi_margin_m", 5.0))
+        walkway_length_m = float(params.get("walkway_length_m", 20.0))
+        walkway_start_frac_raw = params.get("walkway_start_frac")
+        walkway_start_frac = float(walkway_start_frac_raw) if walkway_start_frac_raw is not None else None
         roi_xy_bounds = params.get("roi_xy_bounds")  # optional [xmin, xmax, ymin, ymax] in world frame
 
-        # Filter frames by explicit ROI if provided, else keep a contiguous walkway slice
-        if roi_xy_bounds is not None and len(roi_xy_bounds) == 4:
-            x0, x1, y0, y1 = [float(v) for v in roi_xy_bounds]
-            selected = [
-                fr
-                for fr in all_frames
-                if (x0 <= fr.c2w_opencv[0, 3] <= x1 and y0 <= fr.c2w_opencv[1, 3] <= y1)
-            ]
-        else:
-            selected = list(all_frames)
-
-        if len(selected) > max_frames:
-            stride = max(1, len(selected) // max_frames)
-            selected = selected[::stride][:max_frames]
+        selected, walkway_info = select_walkway_frames(
+            all_frames,
+            max_frames=max_frames,
+            walkway_length_m=walkway_length_m,
+            walkway_start_frac=walkway_start_frac,
+            roi_xy_bounds=roi_xy_bounds,
+        )
         if not selected:
-            raise RuntimeError("No camera frames remained after ROI filtering.")
+            raise RuntimeError("No camera frames remained after ROI / walkway filtering.")
 
         cam_pos_w = np.asarray([fr.c2w_opencv[:3, 3] for fr in selected], dtype=np.float64)
 
-        # 2. Load & crop TLS point cloud around selected camera walkway
+        # 3. Load & crop TLS point cloud around selected metric camera walkway
         tls_all = read_pcd_xyz(pcd_path)
         if len(tls_all) == 0:
             raise RuntimeError(f"Empty TLS point cloud at {pcd_path}")
@@ -871,20 +1389,27 @@ class OxfordSpiresIngestOp(BaseOperator):
             by0 = float(cam_pos_w[:, 1].min()) - roi_margin_m
             by1 = float(cam_pos_w[:, 1].max()) + roi_margin_m
         z_cam_min = float(cam_pos_w[:, 2].min())
+        z_cam_max = float(cam_pos_w[:, 2].max())
         mask = (
             (tls_all[:, 0] >= bx0)
             & (tls_all[:, 0] <= bx1)
             & (tls_all[:, 1] >= by0)
             & (tls_all[:, 1] <= by1)
             & (tls_all[:, 2] >= z_cam_min - 3.5)
-            & (tls_all[:, 2] <= z_cam_min + 6.0)
+            & (tls_all[:, 2] <= z_cam_max + 8.0)
         )
         tls_crop_w = tls_all[mask]
         if len(tls_crop_w) < 20:
-            # Fallback if camera poses are in unaligned COLMAP coordinates: keep central TLS slice
-            tls_crop_w = tls_all[: min(len(tls_all), 200000)]
+            raise RuntimeError(
+                "Selected camera trajectory does not overlap gt_cloud_merged.pcd "
+                f"(cam_x=[{cam_pos_w[:, 0].min():.2f}, {cam_pos_w[:, 0].max():.2f}], "
+                f"tls_x=[{tls_all[:, 0].min():.2f}, {tls_all[:, 0].max():.2f}], "
+                f"aligned_to_gt_tum={sim3_info['aligned_to_gt_tum']}). "
+                "Oxford Spires nvs_keble_04.zip uses unscaled COLMAP coordinates; "
+                "run 'python scripts/fetch_oxford_spires_keble04.py' to download gt-tum.txt for Sim(3) metric alignment."
+            )
 
-        # 3. Compute local metric frame (start at (0,0,0), ground normal -> +Z, walkway -> +X)
+        # 4. Compute local metric frame (start at (0,0,0), ground normal -> +Z, walkway -> +X)
         t_lw, align_info = compute_local_walkway_transform(cam_pos_w, tls_crop_w)
         rot_lw, trans_lw = t_lw[:3, :3], t_lw[:3, 3]
         tls_local = (tls_crop_w.astype(np.float64) @ rot_lw.T + trans_lw).astype(np.float32)
@@ -898,7 +1423,7 @@ class OxfordSpiresIngestOp(BaseOperator):
         images_out = out_dir / "images"
         images_out.mkdir(parents=True, exist_ok=True)
 
-        # 4. Undistort images to pinhole & transform camera poses to local metric frame
+        # 5. Undistort images to pinhole & transform camera poses to local metric frame
         pinhole_cams: dict[int, CameraModel] = {}
         out_frames: list[FrameRecord] = []
         fov_scale = float(params.get("undistort_fov_scale", 0.85))
@@ -927,9 +1452,45 @@ class OxfordSpiresIngestOp(BaseOperator):
                 )
             )
 
-        _write_colmap_text(out_dir / "colmap" / "sparse" / "0", pinhole_cams, out_frames, tls_local)
+        # 6. Colorize aligned TLS points + save TLS->camera reprojection visual alignment proof
+        diag_dir = out_dir / "diagnostics"
+        tls_rgb = _colorize_and_save_tls_reprojection_check(
+            tls_local,
+            out_frames,
+            pinhole_cams,
+            images_out,
+            diag_dir / "tls_reprojection_check.png",
+        )
 
-        # 5. Persist cropped TLS cloud + MuJoCo hfield + obstacle boxes + coverage plot
+        # Combine Sim(3)-aligned COLMAP sparse points (if present) with aligned ROI TLS points
+        init_pts = tls_local.astype(np.float64)
+        init_rgb = tls_rgb
+        if colmap_pts_w is not None and colmap_rgb is not None and len(colmap_pts_w) > 0:
+            cmask = (
+                (colmap_pts_w[:, 0] >= bx0)
+                & (colmap_pts_w[:, 0] <= bx1)
+                & (colmap_pts_w[:, 1] >= by0)
+                & (colmap_pts_w[:, 1] <= by1)
+                & (colmap_pts_w[:, 2] >= z_cam_min - 3.5)
+                & (colmap_pts_w[:, 2] <= z_cam_max + 8.0)
+            )
+            if int(cmask.sum()) >= 100:
+                c_loc = colmap_pts_w[cmask] @ rot_lw.T + trans_lw
+                c_rgb = colmap_rgb[cmask]
+                c_idx = np.linspace(0, len(c_loc) - 1, min(len(c_loc), 30000), dtype=np.int64)
+                t_idx = np.linspace(0, len(tls_local) - 1, min(len(tls_local), 30000), dtype=np.int64)
+                init_pts = np.vstack([c_loc[c_idx], tls_local[t_idx].astype(np.float64)])
+                init_rgb = np.vstack([c_rgb[c_idx], tls_rgb[t_idx]])
+
+        _write_colmap_text(
+            out_dir / "colmap" / "sparse" / "0",
+            pinhole_cams,
+            out_frames,
+            init_pts,
+            points_rgb=init_rgb,
+        )
+
+        # 7. Persist cropped TLS cloud + MuJoCo hfield + obstacle boxes + walkway centerline waypoints
         tls_dir = out_dir / "tls"
         tls_dir.mkdir(parents=True, exist_ok=True)
         np.save(tls_dir / "cropped_local.npy", tls_local)
@@ -941,12 +1502,29 @@ class OxfordSpiresIngestOp(BaseOperator):
             box_cell_m=float(params.get("box_cell_m", 0.40)),
         )
         cam_pos_local = np.asarray([fr.c2w_opencv[:3, 3] for fr in out_frames], dtype=np.float64)
+        cam_mean = cam_pos_local.mean(axis=0)
+        cam_radius_m = float(1.1 * np.max(np.linalg.norm(cam_pos_local - cam_mean, axis=1))) if len(cam_pos_local) > 0 else 0.0
+        cam_height_med_m = float(np.median(cam_pos_local[:, 2])) if len(cam_pos_local) > 0 else 0.0
+
+        # Sample evenly spaced ground-level walkway centerline waypoints from the walked camera trajectory
+        wp_idxs = np.linspace(0, len(cam_pos_local) - 1, min(len(cam_pos_local), 24), dtype=np.int64)
+        walkway_waypoints = [
+            [round(float(cam_pos_local[i, 0]), 4), round(float(cam_pos_local[i, 1]), 4), 0.0]
+            for i in wp_idxs.tolist()
+        ]
+        terrain_spec["walkway_waypoints_xyz"] = walkway_waypoints
+        write_json(tls_dir / "terrain_spec.json", terrain_spec)
+
         _save_coverage_bev_plot(out_dir / "coverage_bev.png", tls_local, cam_pos_local, terrain_spec)
 
         splits = {
             "train": [fr.rel_path for fr in out_frames if fr.split == "train"],
             "eval": [fr.rel_path for fr in out_frames if fr.split == "eval"],
         }
+        align_info["sim3_alignment"] = sim3_info
+        align_info["walkway_selection"] = walkway_info
+        align_info["camera_bounding_radius_m"] = round(cam_radius_m, 4)
+        align_info["camera_height_above_ground_m"] = round(cam_height_med_m, 4)
         write_json(out_dir / "splits.json", splits)
         write_json(out_dir / "alignment.json", align_info)
 
@@ -962,7 +1540,13 @@ class OxfordSpiresIngestOp(BaseOperator):
                 "num_train": len(splits["train"]),
                 "num_eval": len(splits["eval"]),
                 "num_tls_points": int(len(tls_local)),
+                "num_init_points3d": int(len(init_pts)),
                 "num_obstacle_boxes": int(terrain_spec["num_obstacle_boxes"]),
+                "aligned_to_gt_tum": bool(sim3_info.get("aligned_to_gt_tum", False)),
+                "sim3_scale": float(sim3_info.get("sim3_scale", 1.0)),
+                "sim3_rmse_m": float(sim3_info.get("sim3_rmse_m", 0.0)),
+                "camera_bounding_radius_m": round(cam_radius_m, 3),
+                "camera_height_above_ground_m": round(cam_height_med_m, 3),
                 "camera_models_in": sorted({c.model for c in cameras.values()}),
                 "camera_model_out": "PINHOLE",
             },

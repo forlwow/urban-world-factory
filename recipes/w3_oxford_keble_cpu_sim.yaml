@@ -16,8 +16,9 @@ steps:
     op: native.ingest.oxford_spires
     params:
       scene_id: oxford_keble_04
-      max_frames: 240
-      roi_margin_m: 4.0
+      max_frames: 360
+      walkway_length_m: 20.0
+      roi_margin_m: 5.0
       hfield_cell_m: 0.05
       obstacle_min_h_m: 0.25
       box_cell_m: 0.40
