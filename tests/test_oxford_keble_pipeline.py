@@ -1,0 +1,275 @@
+"""Pure-CPU unit & integration tests for the Oxford Spires Keble 04 W3-W4 pipeline."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from wf.core.artifacts import ArtifactKind
+from wf.core.registry import ExecutionContext, discover_all_ops
+from wf.core.runner import DAGRunner, Recipe
+from wf.core.storage import DataRootManager
+from wf.integrations.deeprobotics_s10.ext.s10_campus_cfg import (
+    DEFAULT_COMMAND_PROFILES,
+    S10RolloutPlan,
+    sample_command_at_time,
+)
+from wf.integrations.gs2d.worker import (
+    build_s10_low_altitude_audit_poses,
+    compute_tls_vs_cloud_elevation_metrics,
+    zbuffer_composite_frame,
+)
+from wf.native.oxford_spires_ingest import (
+    build_hfield_and_boxes_from_cloud,
+    compute_local_walkway_transform,
+    estimate_sim3_umeyama,
+    read_pcd_xyz,
+    write_binary_pcd_xyz,
+    write_png_u16,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _make_synthetic_oxford_source(base_dir: Path) -> Path:
+    """Create a tiny synthetic Oxford Spires Keble 04 dataset (transforms JSON + binary PCD)."""
+    nvs_dir = base_dir / "nvs_keble_04"
+    img_dir = nvs_dir / "images"
+    img_dir.mkdir(parents=True, exist_ok=True)
+
+    # Synthetic courtyard walkway along +X in world frame, with slight slope + side walls at y=+-2.2m
+    xs = np.linspace(-1.0, 9.0, 60)
+    ys = np.linspace(-3.0, 3.0, 40)
+    gx, gy = np.meshgrid(xs, ys)
+    gz = 0.02 * np.clip(gx, 0.0, 8.0)  # gentle ~1.1 deg walkway grade
+    ground = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
+
+    # Left & right courtyard stone walls (1.6 m tall)
+    wx = np.linspace(0.0, 8.0, 50)
+    wz = np.linspace(0.3, 1.8, 12)
+    wxg, wzg = np.meshgrid(wx, wz)
+    wall_l = np.column_stack([wxg.ravel(), np.full(wxg.size, 2.2), wzg.ravel()])
+    wall_r = np.column_stack([wxg.ravel(), np.full(wxg.size, -2.2), wzg.ravel()])
+    cloud = np.vstack([ground, wall_l, wall_r]).astype(np.float32)
+    write_binary_pcd_xyz(base_dir / "gt_cloud_merged.pcd", cloud)
+
+    # Create dummy images + Nerfstudio transforms_train.json & transforms_eval.json
+    dummy_png = np.full((32, 48), 12000, dtype=np.uint16)
+    train_frames = []
+    eval_frames = []
+    for idx in range(8):
+        x_cam = float(idx)
+        fname = f"images/frame_{idx:03d}.png"
+        write_png_u16(nvs_dir / fname, dummy_png)
+        c2w_gl = np.eye(4, dtype=np.float64)
+        c2w_gl[:3, 3] = [x_cam, 0.0, 1.5 + 0.02 * x_cam]
+        entry = {"file_path": fname, "transform_matrix": c2w_gl.tolist()}
+        if idx % 4 == 3:
+            eval_frames.append(entry)
+        else:
+            train_frames.append(entry)
+
+    common_header = {
+        "camera_model": "OPENCV_FISHEYE",
+        "w": 48,
+        "h": 32,
+        "fl_x": 30.0,
+        "fl_y": 30.0,
+        "cx": 24.0,
+        "cy": 16.0,
+        "k1": -0.02,
+        "k2": 0.005,
+        "k3": 0.0,
+        "k4": 0.0,
+    }
+    (nvs_dir / "transforms_train.json").write_text(
+        json.dumps({**common_header, "frames": train_frames}, indent=2), encoding="utf-8"
+    )
+    (nvs_dir / "transforms_eval.json").write_text(
+        json.dumps({**common_header, "frames": eval_frames}, indent=2), encoding="utf-8"
+    )
+    return base_dir
+
+
+def test_pcd_roundtrip_and_sim3_alignment(tmp_path: Path) -> None:
+    rng = np.random.default_rng(7)
+    pts = rng.uniform(-5.0, 5.0, size=(200, 3)).astype(np.float32)
+    pcd_path = tmp_path / "sample.pcd"
+    write_binary_pcd_xyz(pcd_path, pts)
+    loaded = read_pcd_xyz(pcd_path)
+    assert loaded.shape == pts.shape
+    np.testing.assert_allclose(loaded, pts, atol=1e-5)
+
+    # Known Sim(3) transform
+    theta = math.radians(33.0)
+    rot_gt = np.array(
+        [[math.cos(theta), -math.sin(theta), 0.0], [math.sin(theta), math.cos(theta), 0.0], [0.0, 0.0, 1.0]]
+    )
+    scale_gt = 1.75
+    trans_gt = np.array([2.5, -1.2, 0.8])
+    dst = scale_gt * (pts.astype(np.float64) @ rot_gt.T) + trans_gt
+    s_est, r_est, t_est = estimate_sim3_umeyama(pts, dst)
+    assert abs(s_est - scale_gt) < 1e-6
+    np.testing.assert_allclose(r_est, rot_gt, atol=1e-6)
+    np.testing.assert_allclose(t_est, trans_gt, atol=1e-6)
+
+
+def test_oxford_ingest_and_tls_scene_asset(tmp_path: Path) -> None:
+    src_dir = _make_synthetic_oxford_source(tmp_path / "oxford_src")
+    data_root = DataRootManager(tmp_path / "data_root")
+    data_root.init_layout()
+    reg = discover_all_ops()
+
+    ingest_op = reg.get("native.ingest.oxford_spires")
+    ctx = ExecutionContext(
+        run_id="test_ox",
+        step_id="ingest",
+        data_root=data_root,
+        run_dir=data_root.run_dir("test_ox"),
+        params={"source_dir": str(src_dir), "scene_id": "keble_unit", "hfield_cell_m": 0.1},
+        config_hash="ox000001",
+    )
+    out = ingest_op.run({}, ctx)
+    raw_rec = out[ArtifactKind.RAW_CAPTURE]
+    assert (raw_rec.path / "colmap" / "sparse" / "0" / "cameras.txt").exists()
+    assert (raw_rec.path / "colmap" / "sparse" / "0" / "images.txt").exists()
+    assert (raw_rec.path / "tls" / "terrain_tls_hfield.png").exists()
+    assert raw_rec.meta.summary["camera_model_out"] == "PINHOLE"
+    assert raw_rec.meta.summary["num_train"] == 6
+    assert raw_rec.meta.summary["num_eval"] == 2
+    assert raw_rec.meta.summary["num_obstacle_boxes"] > 0
+
+    scene_op = reg.get("native.scene.tls_terrain")
+    ctx2 = ExecutionContext(
+        run_id="test_ox",
+        step_id="scene_tls",
+        data_root=data_root,
+        run_dir=data_root.run_dir("test_ox"),
+        params={"scene_id": "keble_unit"},
+        config_hash="tls00001",
+    )
+    scene_out = scene_op.run({ArtifactKind.RAW_CAPTURE: raw_rec}, ctx2)
+    scene_rec = scene_out[ArtifactKind.SCENE_ASSET]
+    sg = json.loads((scene_rec.path / "scene_graph.json").read_text(encoding="utf-8"))
+    assert sg["terrain_preset"] == "external_scene"
+    assert (scene_rec.path / sg["extra"]["terrain_spec_relpath"]).exists()
+
+
+def test_w3_recipes_dag_validation(tmp_path: Path) -> None:
+    data_root = DataRootManager(tmp_path / "data_root")
+    runner = DAGRunner(discover_all_ops(), data_root)
+    for recipe_name in ("w3_oxford_keble_cpu_sim.yaml", "w3_oxford_keble_demo.yaml"):
+        recipe = Recipe.from_yaml(REPO_ROOT / "recipes" / recipe_name)
+        ordered = runner.validate(recipe)
+        assert len(ordered) >= 4
+
+
+def test_zbuffer_compositing_and_low_alt_audit_helpers() -> None:
+    fg_rgb = np.full((16, 16, 3), [255, 0, 0], dtype=np.uint8)
+    bg_rgb = np.full((16, 16, 3), [0, 0, 255], dtype=np.uint8)
+    fg_depth = np.full((16, 16), 50.0, dtype=np.float32)  # empty background
+    fg_depth[4:12, 4:12] = 2.0  # robot at 2.0 m
+    bg_depth = np.full((16, 16), 5.0, dtype=np.float32)  # courtyard wall at 5.0 m
+    bg_depth[4:12, 8:12] = 1.0  # closer pillar occluding right half of robot
+
+    comp = zbuffer_composite_frame(fg_rgb, fg_depth, bg_rgb, bg_depth)
+    # Visible left half of robot -> red; occluded right half -> blue; background -> blue
+    assert tuple(comp[6, 5]) == (255, 0, 0)
+    assert tuple(comp[6, 9]) == (0, 0, 255)
+    assert tuple(comp[0, 0]) == (0, 0, 255)
+
+    poses = build_s10_low_altitude_audit_poses([-1.0, 7.0, -2.5, 2.5], ground_z_m=0.10, camera_height_m=0.45, step_m=2.0)
+    assert len(poses) >= 9
+    for p in poses:
+        c2w = np.asarray(p["c2w_opencv"])
+        assert abs(c2w[2, 3] - 0.55) < 1e-6
+
+    tls = np.array([[0.0, 0.0, 0.10], [0.5, 0.5, 0.20]])
+    rec = np.array([[0.01, 0.01, 0.12], [0.51, 0.51, 0.17]])
+    m = compute_tls_vs_cloud_elevation_metrics(tls, rec, cell_m=0.10)
+    assert m["overlap_cells"] == 2.0
+    assert abs(m["mae_m"] - 0.025) < 1e-4
+
+
+def test_courtyard_profile_and_plan_export_fg_depth() -> None:
+    assert "courtyard_cruise_turn_stop" in DEFAULT_COMMAND_PROFILES
+    cmd_start = sample_command_at_time("courtyard_cruise_turn_stop", 0.1)
+    cmd_cruise = sample_command_at_time("courtyard_cruise_turn_stop", 1.5)
+    cmd_turn = sample_command_at_time("courtyard_cruise_turn_stop", 4.0)
+    cmd_stop = sample_command_at_time("courtyard_cruise_turn_stop", 6.5)
+    assert cmd_start[0] == 0.0
+    assert cmd_cruise[0] > 0.5 and cmd_cruise[2] == 0.0
+    assert cmd_turn[2] > 0.1
+    assert cmd_stop[0] == 0.0 and cmd_stop[2] == 0.0
+
+    plan = S10RolloutPlan.from_params({"export_fg_depth": True})
+    assert plan.export_fg_depth is True
+
+
+def test_external_hfield_mujoco_smoke_if_installed(tmp_path: Path) -> None:
+    """Live MuJoCo integration smoke on synthetic Oxford hfield + boxes (runs if mujoco+assets exist)."""
+    mujoco = pytest.importorskip("mujoco")
+    pytest.importorskip("onnxruntime")
+    s10_xml = REPO_ROOT / "third_party/repos/deep_robotics_model/S10/mjcf/S10.xml"
+    policy = REPO_ROOT / "third_party/repos/sdk_deploy/src/S10_sdk_deploy/policy/policy.onnx"
+    if not (s10_xml.exists() and policy.exists()):
+        pytest.skip("Official S10 MJCF/policy not checked out in third_party/repos/")
+
+    from wf.integrations.deeprobotics_s10 import worker as s10_worker
+    from wf.integrations.deeprobotics_s10.ext.s10_campus_cfg import load_s10_sensor_config
+
+    src_dir = _make_synthetic_oxford_source(tmp_path / "oxford_src")
+    data_root = DataRootManager(tmp_path / "data_root")
+    data_root.init_layout()
+    reg = discover_all_ops()
+
+    raw_rec = reg.get("native.ingest.oxford_spires").run(
+        {},
+        ExecutionContext(
+            run_id="mj_ox",
+            step_id="ingest",
+            data_root=data_root,
+            run_dir=data_root.run_dir("mj_ox"),
+            params={"source_dir": str(src_dir), "scene_id": "keble_mj"},
+            config_hash="mjox0001",
+        ),
+    )[ArtifactKind.RAW_CAPTURE]
+    scene_rec = reg.get("native.scene.tls_terrain").run(
+        {ArtifactKind.RAW_CAPTURE: raw_rec},
+        ExecutionContext(
+            run_id="mj_ox",
+            step_id="scene",
+            data_root=data_root,
+            run_dir=data_root.run_dir("mj_ox"),
+            params={"scene_id": "keble_mj"},
+            config_hash="mjox0002",
+        ),
+    )[ArtifactKind.SCENE_ASSET]
+
+    sg = json.loads((scene_rec.path / "scene_graph.json").read_text(encoding="utf-8"))
+    cfg = load_s10_sensor_config(REPO_ROOT / "configs/robots/lynx_s10.yaml")
+    model, preset, spawn_xyz, spawn_yaw = s10_worker._load_mujoco_s10_model(
+        sg, cfg, (160, 120), scene_dir=scene_rec.path
+    )
+    assert preset == "external_scene"
+    assert model.nhfield == 1
+    assert spawn_xyz[2] > 0.3
+    assert abs(spawn_yaw) < 1e-6
+
+    # Step 20 physics ticks to confirm stable ground contact on the external hfield
+    data = mujoco.MjData(model)
+    data.qpos[0:3] = list(spawn_xyz)
+    mujoco.mj_forward(model, data)
+    for _ in range(20):
+        mujoco.mj_step(model, data)
+    assert np.isfinite(data.qpos).all()
+
+    # Keep unused helper references checked
+    t_lw, info = compute_local_walkway_transform(np.array([[0.0, 0.0, 1.5], [4.0, 0.0, 1.5]]), np.array([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 2.0, 0.0], [4.0, 2.0, 0.0]]))
+    assert t_lw.shape == (4, 4) and "T_local_world" in info
+    hf_spec = build_hfield_and_boxes_from_cloud(np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [2.0, 2.0, 0.1]]), tmp_path / "hf_unit")
+    assert (tmp_path / "hf_unit" / hf_spec["hfield_file"]).exists()

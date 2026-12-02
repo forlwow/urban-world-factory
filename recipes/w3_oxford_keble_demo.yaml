@@ -1,0 +1,67 @@
+# Week 3-4 single-GPU RTX 4090 end-to-end recipe:
+# Oxford Spires Keble 04 -> 2DGS + TLS metric alignment + S10 0.45m low-altitude audit
+# -> MuJoCo S10 straight/turn/stop rollout -> same-pose 2DGS Z-buffer composited Demo video.
+#
+# Usage on RTX 4090 server:
+#   python scripts/fetch_oxford_spires_keble04.py
+#   bash envs/gs2d/setup_4090_env.sh
+#   export WM_DATA_ROOT=/data/urban-world-factory
+#   export WF_ENV_CMD_GS2D="conda run --no-capture-output -n gs2d python"
+#   export WF_ENV_CMD_DEEPROBOTICS_S10_MUJOCO="conda run --no-capture-output -n gs2d python"
+#   wf run recipes/w3_oxford_keble_demo.yaml --gpu 0 --run-id W03_keble04_demo --resume
+name: w3_oxford_keble_demo
+description: Full Oxford Spires Keble 04 2DGS reconstruction, low-altitude audit & S10 depth-composited Demo.
+robot_config: configs/robots/lynx_s10.yaml
+scene_config: configs/scenes/campus_stairs.yaml
+
+steps:
+  - id: ingest
+    op: native.ingest.oxford_spires
+    params:
+      scene_id: oxford_keble_04
+      max_frames: 240
+      roi_margin_m: 4.0
+      hfield_cell_m: 0.05
+      obstacle_min_h_m: 0.25
+      box_cell_m: 0.40
+
+  - id: recon_gs2d
+    op: gs2d.reconstruct
+    inputs_from: [ingest]
+    params:
+      scene_id: oxford_keble_04
+      iterations: 15000
+      resolution_scale: 2
+      collision_source: tls_hfield  # Switch to "gs2d_tsdf" for 2DGS-vs-TLS collision comparison
+      audit_cam_height_m: 0.45
+      audit_step_m: 1.5
+
+  - id: sim_s10
+    op: deeprobotics_s10.mujoco_rollout
+    inputs_from: [recon_gs2d]
+    params:
+      num_episodes: 1
+      episode_duration_s: 7.0
+      fps: 15.0
+      render_wh: [640, 480]
+      enable_cameras: true
+      enable_lidars: true
+      export_fg_depth: true
+      lidar_channels: 16
+      lidar_horizontal_rays: 60
+      gait_mode: basic
+      policy: pretrained_onnx
+      command_profiles:
+        - courtyard_cruise_turn_stop
+
+  - id: verify_phys
+    op: native.verify.physics_rules
+    inputs_from: [sim_s10]
+    params:
+      max_tilt_deg: 45.0
+      min_base_z_m: 0.08
+      max_speed_mps: 6.0
+
+  - id: composite_demo
+    op: gs2d.composite_demo
+    inputs_from: [recon_gs2d, sim_s10]

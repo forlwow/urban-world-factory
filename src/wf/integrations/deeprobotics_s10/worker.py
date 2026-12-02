@@ -283,10 +283,86 @@ def _add_mujoco_procedural_terrain(wb: ET.Element, preset: str, extra: dict[str,
         )
 
 
+def _inject_external_hfield_and_boxes(
+    root: ET.Element,
+    scene_dir: Path,
+    extra: dict[str, Any],
+) -> tuple[tuple[float, float, float], float]:
+    """Attach an external ``SceneAsset`` MuJoCo ``hfield`` + piecewise obstacle boxes."""
+    spec_rel = str(extra.get("terrain_spec_relpath", "physics/terrain_spec.json"))
+    spec_path = (scene_dir / spec_rel).resolve()
+    if not spec_path.exists():
+        raise FileNotFoundError(
+            f"External SceneAsset terrain_spec.json missing at {spec_path}. "
+            "Produce SceneAsset via native.scene.tls_terrain or gs2d.reconstruct first."
+        )
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    hf_path = (spec_path.parent / spec["hfield_file"]).resolve()
+    if not hf_path.exists():
+        raise FileNotFoundError(f"Heightfield PNG missing at {hf_path}")
+
+    asset = root.find("asset")
+    if asset is None:
+        asset = ET.SubElement(root, "asset")
+    sz = spec["mujoco_size"]
+    ET.SubElement(
+        asset,
+        "hfield",
+        name="external_terrain_hf",
+        file=str(hf_path),
+        size=f"{sz[0]:.5f} {sz[1]:.5f} {sz[2]:.5f} {sz[3]:.5f}",
+    )
+
+    wb = root.find("worldbody")
+    if wb is None:
+        raise RuntimeError("MJCF root has no <worldbody> element")
+
+    # Lower default flat plane below hfield so wheels contact only the real terrain
+    z_min = float(spec["z_min_m"])
+    for geom in list(wb.findall("geom")):
+        if geom.attrib.get("name") == "floor" or geom.attrib.get("type") == "plane":
+            geom.set("pos", f"0 0 {z_min - 2.0:.4f}")
+
+    cx, cy = float(spec["center_xy"][0]), float(spec["center_xy"][1])
+    ET.SubElement(
+        wb,
+        "geom",
+        name="external_terrain_ground",
+        type="hfield",
+        hfield="external_terrain_hf",
+        pos=f"{cx:.5f} {cy:.5f} {z_min:.5f}",
+        rgba="0.54 0.52 0.48 1",
+        friction="1.0 0.01 0.01",
+        condim="3",
+        group="0",
+    )
+
+    for box in spec.get("obstacle_boxes", []):
+        p = box["pos"]
+        s = box["size"]
+        ET.SubElement(
+            wb,
+            "geom",
+            name=str(box["name"]),
+            type="box",
+            pos=f"{p[0]:.4f} {p[1]:.4f} {p[2]:.4f}",
+            size=f"{s[0]:.4f} {s[1]:.4f} {s[2]:.4f}",
+            rgba="0.62 0.58 0.54 1",
+            friction="1.0 0.01 0.01",
+            group="0",
+        )
+
+    sp = spec.get("spawn_xyz", [0.0, 0.0, 0.45])
+    spawn_xyz = (float(sp[0]), float(sp[1]), float(sp[2]))
+    spawn_yaw = float(spec.get("spawn_yaw_rad", 0.0))
+    return spawn_xyz, spawn_yaw
+
+
 def _load_mujoco_s10_model(
     scene_graph: dict[str, Any],
     robot_cfg: dict[str, Any],
     render_wh: tuple[int, int],
+    scene_dir: Path | None = None,
 ) -> tuple[Any, str, tuple[float, float, float], float]:
     """Build a MuJoCo ``MjModel`` for the selected terrain preset with cameras attached."""
     import mujoco
@@ -338,7 +414,7 @@ def _load_mujoco_s10_model(
         model = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
         return model, preset, (0.0, -2.5, 0.45), math.pi / 2.0
 
-    # Standard procedural MuJoCo scene using official deep_robotics_model/S10/mjcf/S10.xml
+    # Standard procedural or external_scene MuJoCo scene using official S10.xml
     mjcf_dir_rel = robot_cfg.get("official_assets", {}).get(
         "mjcf", "third_party/repos/deep_robotics_model/S10/mjcf/"
     )
@@ -356,6 +432,14 @@ def _load_mujoco_s10_model(
             comp.attrib["meshdir"] = str(mesh_dir) + "/"
 
     _inject_cameras_and_visual_globals(root, robot_cfg, render_wh)
+
+    if preset == "external_scene":
+        if scene_dir is None:
+            raise ValueError("scene_dir is required when terrain_preset == 'external_scene'")
+        spawn_xyz, spawn_yaw = _inject_external_hfield_and_boxes(root, scene_dir, extra)
+        model = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
+        return model, preset, spawn_xyz, spawn_yaw
+
     wb = root.find("worldbody")
     if wb is not None:
         _add_mujoco_procedural_terrain(wb, preset, extra)
@@ -470,7 +554,7 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
     gait_nav_code = GAIT_MODE_CODES[plan.gait_mode]["nav"]
 
     model, preset, spawn_xyz, spawn_yaw = _load_mujoco_s10_model(
-        scene_graph, robot_cfg, plan.render_wh
+        scene_graph, robot_cfg, plan.render_wh, scene_dir=scene_dir
     )
     model.opt.timestep = SIM_DT_SEC
     data = mujoco.MjData(model)
@@ -510,6 +594,7 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
     renderer = None
     scene_opt_tp = None
     scene_opt_ego = None
+    scene_opt_fg = None
     if plan.enable_cameras:
         try:
             renderer = mujoco.Renderer(model, height=plan.render_wh[1], width=plan.render_wh[0])
@@ -525,9 +610,37 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
             scene_opt_ego = mujoco.MjvOption()
             scene_opt_ego.geomgroup[:] = 0
             scene_opt_ego.geomgroup[0] = 1  # terrain / obstacles / landmarks (skip self 350k-tri STL)
+
+            scene_opt_fg = mujoco.MjvOption()
+            scene_opt_fg.geomgroup[:] = 0
+            scene_opt_fg.geomgroup[2] = 1  # robot-only foreground pass for 2DGS Z-buffer compositing
         except Exception as exc:
             print(f"[WARN] Offscreen MuJoCo Renderer unavailable ({exc}); exporting telemetry only.")
             renderer = None
+
+    # Precompute camera IDs & pinhole intrinsics for 2DGS same-pose compositing
+    cam_names = ("front", "back", "left", "right")
+    tracked_cams = ("third_person", *(f"cam_{c}" for c in cam_names))
+    cam_ids = {
+        cname: int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, cname))
+        for cname in tracked_cams
+    }
+    w_px, h_px = plan.render_wh
+    cam_intrinsics: dict[str, dict[str, float]] = {}
+    for cname, cid in cam_ids.items():
+        if cid >= 0:
+            fovy_deg = float(model.cam_fovy[cid])
+            fy = 0.5 * h_px / max(math.tan(math.radians(fovy_deg) * 0.5), 1e-6)
+            cam_intrinsics[cname] = {
+                "width": float(w_px),
+                "height": float(h_px),
+                "fx": round(fy, 4),
+                "fy": round(fy, 4),
+                "cx": round(0.5 * w_px, 4),
+                "cy": round(0.5 * h_px, 4),
+                "fovy_deg": round(fovy_deg, 4),
+            }
+    gl_to_cv = np.diag([1.0, -1.0, -1.0])
 
     policy_hz = 1.0 / (SIM_DT_SEC * POLICY_DECIMATION)  # 50 Hz
     record_stride = max(1, int(round(policy_hz / max(plan.record_fps, 1.0))))
@@ -544,7 +657,6 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     episode_ids: list[str] = []
-    cam_names = ("front", "back", "left", "right")
     try:
         for ep_idx in range(plan.num_episodes):
             profile = plan.command_profiles[ep_idx % len(plan.command_profiles)]
@@ -553,7 +665,11 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
             # Reset MuJoCo state
             mujoco.mj_resetData(model, data)
             # Slight lateral offset on multi-episode stairs/flat scenes for diversity
-            lat_jitter = 0.0 if preset == "mujoco_track" else float((ep_idx % 3 - 1) * 0.25)
+            lat_jitter = (
+                0.0
+                if preset in ("mujoco_track", "external_scene")
+                else float((ep_idx % 3 - 1) * 0.25)
+            )
             data.qpos[0:3] = [spawn_xyz[0], spawn_xyz[1] + lat_jitter, spawn_xyz[2]]
             data.qpos[3:7] = [math.cos(spawn_yaw / 2.0), 0.0, 0.0, math.sin(spawn_yaw / 2.0)]
             data.qpos[7:23] = dof_default_robot
@@ -571,9 +687,13 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
             imu_list: list[np.ndarray] = []
             cmd_list: list[np.ndarray] = []
             depth_list: list[np.ndarray] = []
+            fg_depth_tp_list: list[np.ndarray] = []
             lidar_f_list: list[np.ndarray] = []
             lidar_b_list: list[np.ndarray] = []
-            cam_frames: dict[str, list[np.ndarray]] = {c: [] for c in (*cam_names, "third_person")}
+            cam_c2w_lists: dict[str, list[np.ndarray]] = {cname: [] for cname in tracked_cams}
+            cam_frames: dict[str, list[np.ndarray]] = {
+                c: [] for c in (*cam_names, "third_person", "third_person_fg")
+            }
 
             last_tau_robot = np.zeros(16, dtype=np.float32)
             for p_step in range(num_policy_steps):
@@ -633,6 +753,16 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                     imu_list.append(np.concatenate([acc_b, gyr_b]))
                     cmd_list.append(cmd.copy())
 
+                    if plan.export_fg_depth:
+                        for cname, cid in cam_ids.items():
+                            if cid < 0:
+                                continue
+                            c2w = np.eye(4, dtype=np.float32)
+                            r_mj = data.cam_xmat[cid].reshape(3, 3)
+                            c2w[:3, :3] = (r_mj @ gl_to_cv).astype(np.float32)
+                            c2w[:3, 3] = data.cam_xpos[cid].astype(np.float32)
+                            cam_c2w_lists[cname].append(c2w)
+
                     if plan.enable_lidars:
                         lidar_f_list.append(
                             _sample_mujoco_lidar(
@@ -662,6 +792,15 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                         renderer.disable_depth_rendering()
                         depth_list.append(d_img)
 
+                        if plan.export_fg_depth and scene_opt_fg is not None:
+                            renderer.update_scene(data, camera="third_person", scene_option=scene_opt_fg)
+                            cam_frames["third_person_fg"].append(renderer.render().copy())
+                            renderer.enable_depth_rendering()
+                            renderer.update_scene(data, camera="third_person", scene_option=scene_opt_fg)
+                            d_fg = np.clip(renderer.render(), 0.0, 50.0).astype(np.float16)
+                            renderer.disable_depth_rendering()
+                            fg_depth_tp_list.append(d_fg)
+
             num_recorded = len(ts_list)
             telemetry: dict[str, np.ndarray] = {
                 "timestamps": np.asarray(ts_list, dtype=np.float64),
@@ -677,9 +816,16 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
             }
             if depth_list:
                 telemetry["sensors/depth_front"] = np.asarray(depth_list, dtype=np.float16)
+            if fg_depth_tp_list:
+                telemetry["sensors/fg_depth_third_person"] = np.asarray(
+                    fg_depth_tp_list, dtype=np.float16
+                )
             if lidar_f_list:
                 telemetry["sensors/lidar_front"] = np.asarray(lidar_f_list, dtype=np.float32)
                 telemetry["sensors/lidar_back"] = np.asarray(lidar_b_list, dtype=np.float32)
+            for cname, poses in cam_c2w_lists.items():
+                if poses:
+                    telemetry[f"cameras/{cname}_c2w"] = np.asarray(poses, dtype=np.float32)
 
             meta = EpisodeMetaContract(
                 episode_id=ep_id,
@@ -696,6 +842,8 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                     "resolved_gait_policy": resolved_gait,
                     "policy_onnx": str(onnx_path.name),
                     "cameras_rendered": renderer is not None,
+                    "export_fg_depth": plan.export_fg_depth,
+                    "camera_intrinsics": cam_intrinsics,
                     "render_wh": list(plan.render_wh),
                 },
             )

@@ -1,0 +1,55 @@
+# Week 3 pure-CPU recipe: Oxford Spires Keble College 04 TLS metric terrain + S10 MuJoCo rollout
+# Validates walkway crop, fisheye undistortion, TLS hfield + piecewise box collision, and S10
+# straight -> turn -> stop physics BEFORE running 2DGS GPU reconstruction on RTX 4090.
+#
+# Usage:
+#   python scripts/fetch_oxford_spires_keble04.py
+#   export WF_ENV_CMD_DEEPROBOTICS_S10_MUJOCO=python3
+#   wf run recipes/w3_oxford_keble_cpu_sim.yaml --run-id W03_keble04_tls_cpu --resume
+name: w3_oxford_keble_cpu_sim
+description: Pure-CPU Oxford Spires Keble 04 TLS walkway physics rollout with S10 MuJoCo + L4a QA.
+robot_config: configs/robots/lynx_s10.yaml
+scene_config: configs/scenes/campus_stairs.yaml
+
+steps:
+  - id: ingest
+    op: native.ingest.oxford_spires
+    params:
+      scene_id: oxford_keble_04
+      max_frames: 240
+      roi_margin_m: 4.0
+      hfield_cell_m: 0.05
+      obstacle_min_h_m: 0.25
+      box_cell_m: 0.40
+
+  - id: scene_tls
+    op: native.scene.tls_terrain
+    inputs_from: [ingest]
+    params:
+      scene_id: oxford_keble_04
+
+  - id: sim
+    op: deeprobotics_s10.mujoco_rollout
+    inputs_from: [scene_tls]
+    params:
+      num_episodes: 1
+      episode_duration_s: 7.0
+      fps: 10.0
+      render_wh: [640, 480]
+      enable_cameras: true
+      enable_lidars: true
+      export_fg_depth: true
+      lidar_channels: 16
+      lidar_horizontal_rays: 60
+      gait_mode: basic
+      policy: pretrained_onnx
+      command_profiles:
+        - courtyard_cruise_turn_stop
+
+  - id: verify_phys
+    op: native.verify.physics_rules
+    inputs_from: [sim]
+    params:
+      max_tilt_deg: 45.0
+      min_base_z_m: 0.08
+      max_speed_mps: 6.0

@@ -287,6 +287,12 @@ DEFAULT_COMMAND_PROFILES: dict[str, list[CommandSegment]] = {
         CommandSegment(1.0, 0.0, 0.0, 0.0),
         CommandSegment(2.4, 0.9, 0.0, 0.2),
     ],
+    "courtyard_cruise_turn_stop": [
+        CommandSegment(0.4, 0.0, 0.0, 0.0),
+        CommandSegment(3.0, 0.85, 0.0, 0.0),
+        CommandSegment(2.0, 0.65, 0.0, 0.30),
+        CommandSegment(1.6, 0.0, 0.0, 0.0),
+    ],
 }
 
 
@@ -333,6 +339,7 @@ class S10RolloutPlan:
         default_factory=lambda: ["stairs_climb", "s_curve_avoid", "lateral_and_spin", "stop_and_go"]
     )
     heading_hold_kp: float = 0.0  # >0 keeps straight heading on stairs/track tests
+    export_fg_depth: bool = False  # Export robot-only RGB/depth & camera poses for 2DGS compositing
     seed: int = 42
 
     @classmethod
@@ -363,6 +370,7 @@ class S10RolloutPlan:
             strict_gait_policy=bool(params.get("strict_gait_policy", False)),
             command_profiles=[str(p) for p in profiles],
             heading_hold_kp=float(params.get("heading_hold_kp", 0.0)),
+            export_fg_depth=bool(params.get("export_fg_depth", False)),
             seed=int(params.get("seed", 42)),
         )
 
