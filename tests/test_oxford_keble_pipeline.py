@@ -431,3 +431,29 @@ def test_contiguous_walkway_selector_and_alpha_zbuffer() -> None:
     c2w_last = np.asarray(poses[-1]["c2w_opencv"])
     assert c2w_last[1, 3] > 0.5  # followed the curved +Y centerline instead of staying on y=0
 
+
+def test_spawn_offset_and_conda_auto_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify origin_offset_m insets spawn inside walkway & SubprocessIntegrationOperator auto-finds conda."""
+    cam_pos = np.array([[float(i), 0.0, 1.5] for i in range(21)], dtype=np.float64)
+    tls_pts = np.array(
+        [[float(x), float(y), 0.0] for x in range(-2, 23, 2) for y in range(-3, 4, 2)],
+        dtype=np.float64,
+    )
+    t_lw, info = compute_local_walkway_transform(cam_pos, tls_pts, origin_offset_m=4.5)
+    assert abs(info["origin_world"][0] - 5.0) < 1e-6  # first waypoint >= 4.5 m is x=5.0
+    cam_local = (cam_pos @ t_lw[:3, :3].T) + t_lw[:3, 3]
+    assert cam_local[0, 0] < -4.0  # observed cameras exist well behind S10 & third_person (-2 m)
+    assert cam_local[-1, 0] > 14.0  # long straight runway ahead of S10
+
+    # Auto-discovery of isolated conda python without needing WF_ENV_CMD_GS2D export
+    fake_conda = tmp_path / "miniconda3"
+    fake_py = fake_conda / "envs" / "gs2d" / "bin" / "python"
+    fake_py.parent.mkdir(parents=True, exist_ok=True)
+    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.delenv("WF_ENV_CMD_GS2D", raising=False)
+    monkeypatch.setenv("CONDA_PREFIX", str(fake_conda / "envs" / "world"))
+    gs2d_op = discover_all_ops().get("gs2d.reconstruct")
+    resolved = gs2d_op.resolve_python_executable("gs2d")
+    assert resolved == [str(fake_py)]
+
+

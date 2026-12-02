@@ -378,6 +378,14 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
             "--port",
             str(int(params.get("gui_port", 6099))),
         ]
+        if params.get("lambda_dist") is not None:
+            train_cmd.extend(["--lambda_dist", str(float(params["lambda_dist"]))])
+        if params.get("lambda_normal") is not None:
+            train_cmd.extend(["--lambda_normal", str(float(params["lambda_normal"]))])
+        if params.get("data_device"):
+            train_cmd.extend(["--data_device", str(params["data_device"])])
+        if params.get("densify_until_iter") is not None:
+            train_cmd.extend(["--densify_until_iter", str(int(params["densify_until_iter"]))])
         subprocess.run(train_cmd, check=True)
 
     # 2. Extract 2DGS TSDF mesh + render held-out evaluation views
@@ -396,6 +404,10 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
     ]
     if params.get("mesh_voxel_size_m") is not None:
         render_cmd.extend(["--voxel_size", str(float(params["mesh_voxel_size_m"]))])
+    if params.get("mesh_sdf_trunc_m") is not None:
+        render_cmd.extend(["--sdf_trunc", str(float(params["mesh_sdf_trunc_m"]))])
+    if params.get("mesh_depth_ratio") is not None:
+        render_cmd.extend(["--depth_ratio", str(float(params["mesh_depth_ratio"]))])
     if params.get("mesh_unbounded"):
         render_cmd.append("--unbounded")
     subprocess.run(render_cmd, check=True)
