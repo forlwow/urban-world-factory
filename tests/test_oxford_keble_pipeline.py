@@ -22,6 +22,7 @@ from wf.integrations.gs2d.ground import GroundSurface, load_ground_height
 from wf.integrations.gs2d.ground_texture import GroundTexture, build_ground_texture
 from wf.integrations.gs2d.replay import _compare_background
 from wf.integrations.gs2d.tls_depth import project_tls_depth, summarize_render_depth
+from wf.integrations.gs2d.view_ab import make_view_ab_recipe
 from wf.integrations.gs2d.worker import (
     build_s10_low_altitude_audit_poses,
     compute_tls_vs_cloud_elevation_metrics,
@@ -180,6 +181,54 @@ def test_w3_recipes_dag_validation(tmp_path: Path) -> None:
         recipe = Recipe.from_yaml(REPO_ROOT / "recipes" / recipe_name)
         ordered = runner.validate(recipe)
         assert len(ordered) >= 4
+
+
+def test_side_view_ab_preserves_baseline_inputs_and_holdout(tmp_path: Path) -> None:
+    source = _make_synthetic_oxford_source(tmp_path / "another_survey")
+    manager = DataRootManager(tmp_path / "data")
+    registry = discover_all_ops()
+    baseline_params = {
+        "source_dir": str(source),
+        "scene_id": "another_scene",
+        "use_full_courtyard_for_gs": True,
+        "max_gs_frames": 4,
+        "hfield_cell_m": 0.1,
+    }
+    config = {
+        "name": "survey",
+        "steps": [
+            {"id": "capture", "op": "native.ingest.oxford_spires", "params": baseline_params},
+            {"id": "model", "op": "gs2d.reconstruct", "inputs_from": ["capture"]},
+        ],
+    }
+    run = manager.run_dir("baseline")
+    (run / "recipe_snapshot.yaml").write_text(json.dumps(config), encoding="utf-8")
+    op = registry.get("native.ingest.oxford_spires")
+    baseline = op.run({}, ExecutionContext(
+        run_id="baseline", step_id="capture", data_root=manager, run_dir=run,
+        params=baseline_params, config_hash="viewbase",
+    ))[ArtifactKind.RAW_CAPTURE].path
+    (run / "manifest.json").write_text(json.dumps({
+        "steps": {"capture": {
+            "status": "DONE", "op": op.spec.name, "outputs": {"raw_capture": str(baseline)},
+        }},
+    }), encoding="utf-8")
+
+    experiment = make_view_ab_recipe(run, extra_views=2, view_range_m=15.0)
+    assert DAGRunner(registry, manager).validate(experiment) == ["capture", "model"]
+    candidate = op.run({}, ExecutionContext(
+        run_id="extra", step_id="capture", data_root=manager, run_dir=manager.run_dir("extra"),
+        params=experiment.steps[0].params, config_hash="viewplus",
+    ))[ArtifactKind.RAW_CAPTURE].path
+    baseline_names = sorted(path.stem for path in (baseline / "images").iterdir())
+    split = json.loads((candidate / "colmap/view_split.json").read_text(encoding="utf-8"))
+    assert split["baseline"] == baseline_names
+    assert split["holdout"] == baseline_names[::8]
+    assert 0 < len(split["extra_images"]) <= 2
+    for path in (baseline / "images").iterdir():
+        assert (candidate / "images" / path.name).read_bytes() == path.read_bytes()
+    for rel in ("colmap/sparse/0/points3D.txt", "tls/cropped_local.npy", "tls/terrain_spec.json"):
+        assert (baseline / rel).read_bytes() == (candidate / rel).read_bytes()
 
 
 def test_zbuffer_compositing_and_low_alt_audit_helpers() -> None:
@@ -353,6 +402,25 @@ def test_textured_ground_tracks_holes_late_hits_and_aligned_detail() -> None:
     np.testing.assert_array_equal(out_rgb[0, :, 0], [100, 100, 0, 65, 0, 0])
     assert counts["photo_ground_holes_filled"] == counts["photo_ground_late_hits_fixed"] == 1
     assert counts["photo_ground_detail_pixels"] == 1
+
+
+def test_medium_alpha_ground_detail_requires_both_depths_and_photo_coverage() -> None:
+    depth = np.array([[2.03, 2.03, 1.90, 2.03, 2.08, 2.03]])
+    median = np.array([[2.01, 1.80, 2.01, 2.01, 2.01, np.nan]])
+    tls = {"depth": np.full_like(depth, 2.0)}
+    alpha = np.full_like(depth, 0.8)
+    rgb = np.zeros((1, 6, 3), dtype=np.uint8)
+    near = np.ones_like(depth, dtype=bool)
+    photo = np.full_like(rgb, 100)
+    covered = np.array([[True, True, True, False, True, True]])
+    fixed, depth_out, alpha_out, metrics, repair_mask = _compare_background(
+        tls, near, rgb, depth, alpha, 0.10, (photo, covered), median_depth=median,
+    )
+    np.testing.assert_array_equal(fixed[0, :, 0], [55, 0, 0, 0, 0, 0])
+    np.testing.assert_array_equal(depth_out, depth)
+    np.testing.assert_array_equal(alpha_out, alpha)
+    assert not repair_mask.any()
+    assert metrics["photo_ground_dual_depth_detail_pixels"] == 1
 
 
 def test_default_data_root_layout_a(monkeypatch: pytest.MonkeyPatch) -> None:

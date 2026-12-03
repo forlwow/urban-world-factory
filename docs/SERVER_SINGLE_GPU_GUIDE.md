@@ -34,3 +34,31 @@
      rsync -av serverA:/data/urban-world-factory/02_runs/20261212_W05_campus/ /data/urban-world-factory/02_runs/20261212_W05_campus/
      ```
    - 在新机器拉取同版本代码后，执行完全相同的 `--run-id ... --resume` 命令，已完成步骤自动缓存命中秒过，从断点无缝继续。
+
+## 三、四向回放与侧向照片 A/B
+
+在仓库根目录进入已有的 `world` 环境，使用原运行的数据盘。已有 run 需要保留 2DGS 模型、标定照片、TLS 数据和 `export_fg_depth: true` 导出的轨迹。
+
+```bash
+source scripts/env_workspace.sh
+baseline_run="$WM_DATA_ROOT/02_runs/W03_keble04_demo_v5"
+python -m wf.integrations.gs2d.replay "$baseline_run" --gpu 1 --four-views \
+  --ground-texture --ground-detail-m 0.05 --time 1.5 --time 4.68
+```
+
+默认按指定时刻输出对照图和 `frames.jsonl`。每张关键帧图从左到右是原始 2DGS、TLS 参考、修复结果。报告里的 `tls_scan_depth` 按各机位有点云支持的射线统计，可随 `tls_rays` 一起核对。加 `--video` 会输出四宫格视频，上排前、后，下排左、右。去掉 `--four-views` 可生成原来的第三人称和机载前视。
+
+在同一轨迹上验证侧向观测时，先更新固定留出划分所需的 2DGS 补丁，再训练候选模型。程序从原 run 的配方读取参数，并按标定姿态估算哪些未选照片能覆盖路线两侧。实际选中的数量和文件记在 `report/diagnostics/view_split.json`。
+
+```bash
+python scripts/setup_third_party.py gs2d
+python -m wf.integrations.gs2d.view_ab "$baseline_run" \
+  --gpu 1 --extra-views 120 --run-id W03_keble04_side_ab
+python -m wf.integrations.gs2d.replay "$baseline_run" \
+  --gpu 1 --four-views --time 1.5 --time 4.68 \
+  --visual-run "$WM_DATA_ROOT/02_runs/W03_keble04_side_ab"
+```
+
+训练沿用基线的留出图、初始点云和 TLS 地形。候选回放会检查场景 ID 和米制坐标系，并复用基线的逐帧内外参。比较原始重建时使用关键帧对照图的第一栏。照片范围可用 `--view-range-m` 调整，`--extra-views` 是增量上限。
+
+换场景时，在配方中设置 `scene_id`、相机图像和标定目录 `source_dir` / `nvs_dir`、`tls_pcd_path` 和路线范围。相机位姿和点云需要处在同一米制坐标系。新场景先生成自己的模型和轨迹，再传入对应的 run。更大区域可以配置 `walkway_start_frac`、`walkway_length_m`、`gs_courtyard_radius_m` 和 `max_gs_frames`。单卡处理长路线时按重叠 ROI 分开重建和回放，纹理图集和碰撞高度场分别按局部范围生成。

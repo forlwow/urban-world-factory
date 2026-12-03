@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -110,7 +111,15 @@ def build_ground_texture(
     cameras, frames = calibrated
     # Match the pinned 2DGS COLMAP --eval split and exclude the dataset's eval images.
     ordered = sorted(frames, key=lambda f: Path(f.rel_path).name.split(".")[0])
-    training = [f for i, f in enumerate(ordered) if i % 8 and f.split == "train"]
+    split_path = raw_capture / "colmap" / "view_split.json"
+    holdout = (
+        set(json.loads(split_path.read_text(encoding="utf-8"))["holdout"])
+        if split_path.is_file()
+        else {Path(f.rel_path).name.split(".")[0] for f in ordered[::8]}
+    )
+    training = [
+        f for f in ordered if f.split == "train" and Path(f.rel_path).name.split(".")[0] not in holdout
+    ]
     cloud = load_tls_points(raw_capture / "tls" / "cropped_local.npy")
 
     x0, x1, y0, y1 = surface.bounds_xy

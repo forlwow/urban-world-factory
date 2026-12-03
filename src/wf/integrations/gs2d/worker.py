@@ -442,6 +442,12 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
     if not math.isfinite(tls_depth_weight) or tls_depth_weight < 0:
         raise ValueError("tls_depth_weight must be a finite, nonnegative number")
     src_tls = raw_dir / "tls"
+    split_path = raw_dir / "colmap" / "view_split.json"
+    view_split = json.loads(split_path.read_text(encoding="utf-8")) if split_path.is_file() else None
+    if view_split is not None and "view_split.json" not in (
+        gs2d_repo / "scene" / "dataset_readers.py"
+    ).read_text(encoding="utf-8"):
+        raise RuntimeError("Fixed GS2D split support missing. Run: python scripts/setup_third_party.py gs2d")
 
     # 1. Train 2DGS on the metric, undistorted pinhole COLMAP folder inside RawCapture
     splat_src = model_dir / "point_cloud" / f"iteration_{iterations}" / "point_cloud.ply"
@@ -485,11 +491,16 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
             if "WF_GS2D_TLS_SUPERVISION" not in (gs2d_repo / "train.py").read_text(encoding="utf-8"):
                 raise RuntimeError("TLS training hook missing. Run: python scripts/setup_third_party.py gs2d")
             tls_config = vis_dir / "tls_depth_config.json"
-            write_json(tls_config, {
+            settings = {
                 "terrain_spec": str(src_tls / "terrain_spec.json"),
                 "depth_weight": tls_depth_weight,
                 "virtual_every": int(params.get("tls_virtual_every", 4)),
-            })
+            }
+            if view_split is not None:
+                settings["photo_camera_names"] = sorted(
+                    set(view_split["baseline"]) - set(view_split["holdout"])
+                )
+            write_json(tls_config, settings)
             train_env["WF_GS2D_TLS_SUPERVISION"] = str(tls_config)
         subprocess.run(train_cmd, check=True, env=train_env)
 
@@ -567,6 +578,7 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
         raw_dir / "coverage_bev.png",
         raw_dir / "alignment.json",
         raw_dir / "diagnostics" / "tls_reprojection_check.png",
+        split_path,
     ):
         if src_diag.exists():
             shutil.copy2(src_diag, diag_report_dir / src_diag.name)

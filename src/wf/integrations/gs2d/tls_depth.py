@@ -120,7 +120,15 @@ class TLSDepthSupervision:
             )
 
         self.photo_refs = {}
+        photo_camera_names = config.get("photo_camera_names")
+        photo_camera_names = set(photo_camera_names) if photo_camera_names is not None else None
+        # Hold the expected TLS photo-loss weight when the RGB pool grows.
+        self.photo_weight = self.weight * (
+            len(train_cameras) / len(photo_camera_names) if photo_camera_names else 1.0
+        )
         for camera in train_cameras:
+            if photo_camera_names is not None and camera.image_name not in photo_camera_names:
+                continue
             c2w = camera.world_view_transform.T.inverse().detach().cpu().numpy()
             samples = reference(camera, c2w)
             if samples is not None:
@@ -169,4 +177,4 @@ class TLSDepthSupervision:
         photo_loss = tls_depth_loss(output, *samples) if samples is not None else 0.0
         if iteration % (self.virtual_every * 250) == 0:
             print(f"[TLS depth] step={iteration} rgb={float(photo_loss):.4f} route={float(route_loss):.4f}", flush=True)
-        return self.weight * photo_loss
+        return self.photo_weight * photo_loss

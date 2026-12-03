@@ -25,6 +25,7 @@ import shutil
 import struct
 import zlib
 from dataclasses import dataclass
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -921,6 +922,60 @@ def select_walkway_frames(
     return selected_frames, win_info
 
 
+def select_extra_scene_views(
+    frames: list[FrameRecord],
+    baseline: list[FrameRecord],
+    tls_local: np.ndarray,
+    route_local: np.ndarray,
+    world_to_local: np.ndarray,
+    max_frames: int,
+    max_range_m: float,
+) -> list[FrameRecord]:
+    """Rank unused training photos by their estimated coverage of either side of the route."""
+    if max_frames <= 0:
+        return []
+    used = {frame.rel_path for frame in baseline}
+    x0, x1 = route_local[:, 0].min(), route_local[:, 0].max()
+    y_mid = float(np.median(route_local[:, 1]))
+    along_route = tls_local[(tls_local[:, 0] >= x0) & (tls_local[:, 0] <= x1)]
+    scores = []
+    for sign in (1, -1):
+        side = along_route[sign * (along_route[:, 1] - y_mid) >= 1.0]
+        sample = np.linspace(0, len(side) - 1, min(2048, len(side)), dtype=np.int64)
+        points = side[sample]
+        ranked = []
+        if not len(points):
+            scores.append([])
+            continue
+        for frame in frames:
+            if frame.rel_path in used or frame.split != "train":
+                continue
+            pose = world_to_local @ frame.c2w_opencv
+            xyz = (points - pose[:3, 3]) @ pose[:3, :3]
+            distance_sq = np.einsum("ij,ij->i", xyz, xyz)
+            x, y, z = xyz.T
+            # Use a forward cone to rank candidates before decoding or rectifying images.
+            sees_side = (
+                (z > 0.3) & (distance_sq <= max_range_m**2)
+                & (np.abs(x) <= z) & (np.abs(y) <= 0.75 * z)
+            )
+            if sees_side.any():
+                score = float(np.sum(1.0 / (1.0 + distance_sq[sees_side])) / len(points))
+                ranked.append((score, frame))
+        ranked.sort(key=lambda item: (-item[0], item[1].rel_path))
+        scores.append([frame for _, frame in ranked])
+
+    selected = []
+    for left, right in zip_longest(*scores):
+        for frame in (left, right):
+            if frame is not None and frame.rel_path not in used:
+                selected.append(frame)
+                used.add(frame.rel_path)
+            if len(selected) == max_frames:
+                return selected
+    return selected
+
+
 # =============================================================================
 # ROI Cropping, Gravity/Walkway Frame Alignment & MuJoCo hfield + Box Builder
 # =============================================================================
@@ -1390,6 +1445,11 @@ class OxfordSpiresIngestOp(BaseOperator):
         max_gs_frames = int(params.get("max_gs_frames", 700))
         gs_tls_margin_m = float(params.get("gs_tls_margin_m", 15.0))
         gs_max_init_points = int(params.get("gs_max_init_points", 100000))
+        gs_extra_views = int(params.get("gs_extra_views", 0))
+        gs_extra_range_m = float(params.get("gs_extra_range_m", 50.0))
+        baseline_dir = Path(params["gs_baseline_capture_dir"]) if params.get("gs_baseline_capture_dir") else None
+        if gs_extra_views < 0 or not math.isfinite(gs_extra_range_m) or gs_extra_range_m <= 0:
+            raise ValueError("Expected gs_extra_views >= 0 and a positive finite gs_extra_range_m")
 
         walkway_frames, walkway_info = select_walkway_frames(
             all_frames,
@@ -1469,6 +1529,27 @@ class OxfordSpiresIngestOp(BaseOperator):
         )
         rot_lw, trans_lw = t_lw[:3, :3], t_lw[:3, 3]
         tls_local = (tls_crop_w.astype(np.float64) @ rot_lw.T + trans_lw).astype(np.float32)
+        walkway_cam_local = walkway_cam_pos_w @ rot_lw.T + trans_lw
+        baseline_count = len(selected)
+        extra_views = []
+        if gs_extra_views:
+            extra_views = select_extra_scene_views(
+                all_frames, selected, tls_local, walkway_cam_local, t_lw,
+                gs_extra_views, gs_extra_range_m,
+            )
+            if not extra_views:
+                raise ValueError("No unused training photos cover the route sides. Check the source coverage or increase gs_extra_range_m.")
+            selected = [*selected, *extra_views]
+            walkway_info["gs_extra_views"] = len(extra_views)
+
+        base_cameras: dict[int, CameraModel] = {}
+        base_frames: dict[str, FrameRecord] = {}
+        if baseline_dir is not None:
+            loaded = _load_colmap_text(baseline_dir / "colmap" / "sparse" / "0")
+            if loaded is None or len(loaded[1]) != baseline_count:
+                raise ValueError("Baseline capture does not match the original camera selection")
+            base_cameras, original_frames = loaded
+            base_frames = {frame.rel_path: frame for frame in original_frames}
 
         # Wider TLS cloud covering the entire courtyard for 2DGS points3D initialization
         if use_full_courtyard_for_gs:
@@ -1509,6 +1590,21 @@ class OxfordSpiresIngestOp(BaseOperator):
         out_frames: list[FrameRecord] = []
         fov_scale = float(params.get("undistort_fov_scale", 0.85))
         for new_id, fr in enumerate(selected, start=1):
+            flat_name = f"{fr.split}_{new_id:04d}{Path(fr.rel_path).suffix or '.jpg'}"
+            dst_img = images_out / flat_name
+            c2w_local = t_lw @ fr.c2w_opencv
+            if baseline_dir is not None and new_id <= baseline_count:
+                saved = base_frames.get(flat_name)
+                if (
+                    saved is None
+                    or fr.camera_id != saved.camera_id
+                    or not np.allclose(c2w_local, saved.c2w_opencv, rtol=0, atol=2e-5)
+                ):
+                    raise ValueError(f"Baseline frame {flat_name} changed pose or identity")
+                pinhole_cams[fr.camera_id] = base_cameras[fr.camera_id]
+                shutil.copyfile(baseline_dir / "images" / flat_name, dst_img)
+                out_frames.append(saved)
+                continue
             src_img = nvs_root / fr.rel_path
             if not src_img.exists():
                 for sub in ("images", "images_train_eval"):
@@ -1516,13 +1612,19 @@ class OxfordSpiresIngestOp(BaseOperator):
                     if alt.exists():
                         src_img = alt
                         break
-            flat_name = f"{fr.split}_{new_id:04d}{Path(fr.rel_path).suffix or '.jpg'}"
-            dst_img = images_out / flat_name
             cam_orig = cameras[fr.camera_id]
-            pinhole_cams[fr.camera_id] = _undistort_image_to_pinhole(
+            pinhole_cam = _undistort_image_to_pinhole(
                 src_img, dst_img, cam_orig, fov_scale=fov_scale
             )
-            c2w_local = t_lw @ fr.c2w_opencv
+            if fr.camera_id in base_cameras:
+                saved_cam = base_cameras[fr.camera_id]
+                if (
+                    (saved_cam.width, saved_cam.height) != (pinhole_cam.width, pinhole_cam.height)
+                    or not np.allclose(saved_cam.params, pinhole_cam.params, rtol=0, atol=2e-5)
+                ):
+                    raise ValueError(f"Extra frame {flat_name} changed intrinsics for camera {fr.camera_id}")
+                pinhole_cam = saved_cam
+            pinhole_cams[fr.camera_id] = pinhole_cam
             out_frames.append(
                 FrameRecord(
                     image_id=new_id,
@@ -1537,7 +1639,7 @@ class OxfordSpiresIngestOp(BaseOperator):
         diag_dir = out_dir / "diagnostics"
         tls_gs_rgb = _colorize_and_save_tls_reprojection_check(
             tls_gs_local,
-            out_frames,
+            out_frames[:baseline_count],
             pinhole_cams,
             images_out,
             diag_dir / "tls_reprojection_check.png",
@@ -1566,43 +1668,66 @@ class OxfordSpiresIngestOp(BaseOperator):
                 init_pts = np.vstack([c_loc[c_idx], tls_gs_local[t_idx].astype(np.float64)])
                 init_rgb = np.vstack([c_rgb[c_idx], tls_gs_rgb[t_idx]])
 
+        sparse_dir = out_dir / "colmap" / "sparse" / "0"
         _write_colmap_text(
-            out_dir / "colmap" / "sparse" / "0",
+            sparse_dir,
             pinhole_cams,
             out_frames,
             init_pts,
             points_rgb=init_rgb,
             max_points=gs_max_init_points,
         )
+        if baseline_dir is not None:
+            for name in ("points3D.txt", "points3D.ply"):
+                saved = baseline_dir / "colmap" / "sparse" / "0" / name
+                if saved.is_file():
+                    shutil.copyfile(saved, sparse_dir / name)
+        if extra_views:
+            base_names = sorted(fr.rel_path.split(".")[0] for fr in out_frames[:baseline_count])
+            saved_split = baseline_dir / "colmap" / "view_split.json" if baseline_dir else None
+            holdout = (
+                json.loads(saved_split.read_text(encoding="utf-8"))["holdout"]
+                if saved_split is not None and saved_split.is_file()
+                else base_names[::8]
+            )
+            write_json(out_dir / "colmap" / "view_split.json", {
+                "baseline": base_names,
+                "holdout": holdout,
+                "extra_images": {
+                    exported.rel_path: original.rel_path
+                    for exported, original in zip(out_frames[baseline_count:], extra_views, strict=True)
+                },
+            })
 
         # 7. Persist walkway TLS cloud + MuJoCo hfield + obstacle boxes + walkway centerline waypoints
         tls_dir = out_dir / "tls"
         tls_dir.mkdir(parents=True, exist_ok=True)
-        np.save(tls_dir / "cropped_local.npy", tls_local)
-        terrain_spec = build_hfield_and_boxes_from_cloud(
-            tls_local,
-            out_dir=tls_dir,
-            cell_size_m=float(params.get("hfield_cell_m", 0.05)),
-            obstacle_min_h_m=float(params.get("obstacle_min_h_m", 0.25)),
-            box_cell_m=float(params.get("box_cell_m", 0.40)),
-        )
-        walkway_cam_local = (walkway_cam_pos_w @ rot_lw.T + trans_lw)
+        if baseline_dir is not None:
+            shutil.copytree(baseline_dir / "tls", tls_dir, dirs_exist_ok=True)
+            terrain_spec = json.loads((tls_dir / "terrain_spec.json").read_text(encoding="utf-8"))
+        else:
+            np.save(tls_dir / "cropped_local.npy", tls_local)
+            terrain_spec = build_hfield_and_boxes_from_cloud(
+                tls_local,
+                out_dir=tls_dir,
+                cell_size_m=float(params.get("hfield_cell_m", 0.05)),
+                obstacle_min_h_m=float(params.get("obstacle_min_h_m", 0.25)),
+                box_cell_m=float(params.get("box_cell_m", 0.40)),
+            )
+            # Sample forward ground-level walkway waypoints starting at S10 spawn (x >= 0).
+            fwd_pts = walkway_cam_local[walkway_cam_local[:, 0] >= -0.25]
+            if len(fwd_pts) < 2:
+                fwd_pts = walkway_cam_local
+            wp_idxs = np.linspace(0, len(fwd_pts) - 1, min(len(fwd_pts), 24), dtype=np.int64)
+            terrain_spec["walkway_waypoints_xyz"] = [
+                [round(float(fwd_pts[i, 0]), 4), round(float(fwd_pts[i, 1]), 4), 0.0]
+                for i in wp_idxs.tolist()
+            ]
+            write_json(tls_dir / "terrain_spec.json", terrain_spec)
         cam_pos_local = np.asarray([fr.c2w_opencv[:3, 3] for fr in out_frames], dtype=np.float64)
         cam_mean = cam_pos_local.mean(axis=0)
         cam_radius_m = float(1.1 * np.max(np.linalg.norm(cam_pos_local - cam_mean, axis=1))) if len(cam_pos_local) > 0 else 0.0
         cam_height_med_m = float(np.median(walkway_cam_local[:, 2])) if len(walkway_cam_local) > 0 else 0.0
-
-        # Sample forward ground-level walkway waypoints starting at S10 spawn (x >= 0)
-        fwd_pts = walkway_cam_local[walkway_cam_local[:, 0] >= -0.25]
-        if len(fwd_pts) < 2:
-            fwd_pts = walkway_cam_local
-        wp_idxs = np.linspace(0, len(fwd_pts) - 1, min(len(fwd_pts), 24), dtype=np.int64)
-        walkway_waypoints = [
-            [round(float(fwd_pts[i, 0]), 4), round(float(fwd_pts[i, 1]), 4), 0.0]
-            for i in wp_idxs.tolist()
-        ]
-        terrain_spec["walkway_waypoints_xyz"] = walkway_waypoints
-        write_json(tls_dir / "terrain_spec.json", terrain_spec)
 
         _save_coverage_bev_plot(out_dir / "coverage_bev.png", tls_local, walkway_cam_local, terrain_spec)
 

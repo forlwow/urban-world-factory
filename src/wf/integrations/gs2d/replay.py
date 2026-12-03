@@ -16,6 +16,7 @@ from typing import Any
 import h5py
 import numpy as np
 
+from wf.core.artifacts import ArtifactKind
 from wf.core.storage import write_json
 from wf.integrations.gs2d.ground import (
     ground_replacement_mask,
@@ -25,6 +26,12 @@ from wf.integrations.gs2d.ground import (
 )
 from wf.integrations.gs2d.ground_texture import GroundTexture, build_ground_texture
 from wf.integrations.gs2d.op import GS2DCompositeDemoOp
+from wf.integrations.gs2d.tls_depth import (
+    load_tls_points,
+    project_tls_depth,
+    summarize_render_depth,
+)
+from wf.integrations.gs2d.view_ab import run_artifact
 from wf.integrations.gs2d.worker import (
     REPO_ROOT,
     _render_gs2d_views,
@@ -33,14 +40,33 @@ from wf.integrations.gs2d.worker import (
 )
 
 CAMERAS = ("third_person", "cam_front")
+ONBOARD_CAMERAS = ("cam_front", "cam_back", "cam_left", "cam_right")
 
 
 def _load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _matched_visual_scene(base_scene: Path, visual_run: Path) -> Path:
+    candidate = run_artifact(visual_run, "gs2d.reconstruct", ArtifactKind.SCENE_ASSET)
+    base, other = (_load_json(path / "scene_graph.json") for path in (base_scene, candidate))
+    if base["scene_id"] != other["scene_id"]:
+        raise ValueError("The visual reconstruction and rollout use different scene IDs")
+    frames = [
+        np.asarray(_load_json(path / "alignment.json")["T_local_world"])
+        for path in (base_scene, candidate)
+    ]
+    if any(frame.shape != (4, 4) for frame in frames) or not np.allclose(*frames, rtol=0, atol=1e-7):
+        raise ValueError("The visual reconstruction and rollout use different metric alignment")
+    return candidate
+
+
 def _prepare_reference(
-    source: dict[str, Any], scratch: Path, times: list[float], video: bool
+    source: dict[str, Any],
+    scratch: Path,
+    times: list[float],
+    video: bool,
+    cameras: tuple[str, ...] = CAMERAS,
 ) -> list[dict[str, Any]]:
     from wf.integrations.deeprobotics_s10.terrain_replay import render_static_terrain
 
@@ -63,11 +89,18 @@ def _prepare_reference(
                 raise ValueError(f"No recorded samples in {path}")
             keyframes = sorted({min(round(t * fps), count - 1) for t in times})
             frames = list(range(count)) if video else keyframes
-            for camera in CAMERAS:
-                poses = h5[f"cameras/{camera}_c2w"][frames]
-                references = render_static_terrain(
-                    scene, extra, poses, meta["extra"]["camera_intrinsics"][camera]
+            intrinsics = meta["extra"]["camera_intrinsics"]
+            missing = [
+                cam for cam in cameras if cam not in intrinsics or f"cameras/{cam}_c2w" not in h5
+            ]
+            if missing:
+                raise ValueError(
+                    f"{episode.name} lacks saved intrinsics or poses for {', '.join(missing)}. "
+                    "Record a MuJoCo rollout with export_fg_depth enabled."
                 )
+            for camera in cameras:
+                poses = h5[f"cameras/{camera}_c2w"][frames]
+                references = render_static_terrain(scene, extra, poses, intrinsics[camera])
                 for frame, (rgb, depth, ground) in zip(frames, references, strict=True):
                     np.savez(
                         scratch / f"{episode.name}_{camera}_{frame}.npz",
@@ -89,6 +122,9 @@ def _compare_background(
     gs_alpha: np.ndarray,
     tolerance_m: float,
     ground_photo: tuple[np.ndarray, np.ndarray] | None = None,
+    *,
+    median_depth: np.ndarray | None = None,
+    detail_tolerance_m: float = 0.05,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any], np.ndarray]:
     """Repair nearby TLS ground rays and transfer photo detail on aligned ground."""
     ref_depth = reference["depth"]
@@ -113,12 +149,32 @@ def _compare_background(
         replace = supported & (missing | late)
         aligned = supported & valid & ~early & ~late & (gs_alpha >= 0.95)
         rgb[aligned] = np.rint(0.35 * rgb[aligned] + 0.65 * photo_rgb[aligned]).astype(np.uint8)
+        guided = np.zeros_like(aligned)
+        if median_depth is not None:
+            with np.errstate(invalid="ignore"):
+                median_error = np.abs(median_depth - ref_depth)
+            guided = (
+                supported
+                & valid
+                & (gs_alpha < 0.95)
+                & ~early
+                & ~late
+                & (np.abs(difference) <= detail_tolerance_m)
+                & np.isfinite(median_depth)
+                & (median_depth > 0.05)
+                & (median_error <= detail_tolerance_m)
+            )
+            weight = (0.65 / 0.95 * gs_alpha[guided])[:, None]
+            rgb[guided] = np.rint(
+                (1 - weight) * rgb[guided] + weight * photo_rgb[guided]
+            ).astype(np.uint8)
         source_color = photo_rgb
         photo_metrics = {
             "photo_ground_covered_pixels": int(supported.sum()),
             "photo_ground_holes_filled": int((replace & missing).sum()),
             "photo_ground_late_hits_fixed": int((replace & late).sum()),
-            "photo_ground_detail_pixels": int(aligned.sum()),
+            "photo_ground_detail_pixels": int((aligned | guided).sum()),
+            "photo_ground_dual_depth_detail_pixels": int(guided.sum()),
         }
     rgb[replace], depth[replace], alpha[replace] = source_color[replace], ref_depth[replace], 1.0
 
@@ -147,12 +203,22 @@ def _run_replay(payload: dict[str, Any]) -> None:
     extra = _load_json(scene_dir / "scene_graph.json")["extra"]
     spec_path = scene_dir / extra["terrain_spec_relpath"]
     height_at = load_ground_height(spec_path.parent, _load_json(spec_path))
-    model_dir = scene_dir / extra["gs2d_model_relpath"]
-    iteration = int(extra["gs2d_iteration"])
+    visual_scene = Path(payload.get("visual_scene") or scene_dir)
+    visual = extra if visual_scene == scene_dir else _load_json(visual_scene / "scene_graph.json")["extra"]
+    model_dir = visual_scene / visual["gs2d_model_relpath"]
+    iteration = int(visual["gs2d_iteration"])
     gs2d_repo = REPO_ROOT / "third_party/repos/gs2d"
     depth_bias = float(payload["source"]["params"].get("depth_bias_m", 0.25))
     photo_config = payload.get("ground_texture")
     texture = GroundTexture.load(Path(photo_config["path"])) if photo_config else None
+    cameras = tuple(payload.get("cameras", CAMERAS))
+    four_views = cameras == ONBOARD_CAMERAS
+    detail_tolerance = payload.get("ground_detail_tolerance_m")
+    scan = None
+    if four_views and extra.get("raw_capture_dir"):
+        scan_path = Path(extra["raw_capture_dir"]) / "tls" / "cropped_local.npy"
+        if scan_path.is_file():
+            scan = load_tls_points(scan_path)
 
     preview_count = write_low_altitude_audit(
         gs2d_repo, model_dir, iteration, spec_path, output / "low_alt_audit"
@@ -171,12 +237,15 @@ def _run_replay(payload: dict[str, Any]) -> None:
             ep_out.mkdir()
             with ExitStack() as stack:
                 h5 = stack.enter_context(h5py.File(episode / "telemetry.h5", "r"))
-                foreground = get_reader(str(episode / "videos/third_person_fg.mp4"))
-                stack.callback(foreground.close)
+                foreground = None
+                if "third_person" in cameras:
+                    foreground = get_reader(str(episode / "videos/third_person_fg.mp4"))
+                    stack.callback(foreground.close)
                 movie = None
                 if payload["video"]:
-                    name = "tls_textured_demo.mp4" if texture is not None else "tls_ground_demo.mp4"
-                    movie_path = ep_out / name
+                    style = "textured" if texture is not None else "ground"
+                    layout = "four_views" if four_views else "demo"
+                    movie_path = ep_out / f"tls_{style}_{layout}.mp4"
                     video_options = {"codec": "libx264", "quality": 8} if texture is not None else {}
                     movie = stack.enter_context(
                         get_writer(str(movie_path), fps=fps, macro_block_size=1, **video_options)
@@ -185,17 +254,20 @@ def _run_replay(payload: dict[str, Any]) -> None:
 
                 for start in range(0, len(frames), 24):
                     batch = frames[start : start + 24]
-                    poses = {cam: h5[f"cameras/{cam}_c2w"][batch] for cam in CAMERAS}
+                    poses = {cam: h5[f"cameras/{cam}_c2w"][batch] for cam in cameras}
                     rendered = {}
-                    for cam in CAMERAS:
+                    for cam in cameras:
                         buffers = _render_gs2d_views(
                             gs2d_repo, model_dir, iteration, poses[cam], intrinsics[cam]
                         )
                         rendered[cam] = list(zip(*buffers, strict=True))
-                    samples = [i for i, frame in enumerate(batch) if frame in keyframes]
+                    samples = [
+                        i for i, frame in enumerate(batch)
+                        if detail_tolerance is not None or frame in keyframes
+                    ]
                     median_depths = {}
                     if samples:
-                        for cam in CAMERAS:
+                        for cam in cameras:
                             _, median, _ = _render_gs2d_views(
                                 gs2d_repo,
                                 model_dir,
@@ -208,7 +280,7 @@ def _run_replay(payload: dict[str, Any]) -> None:
 
                     for index, frame in enumerate(batch):
                         repaired_views = []
-                        for cam in CAMERAS:
+                        for cam in cameras:
                             stem = f"{episode.name}_{cam}_{frame}"
                             with np.load(references / f"{stem}.npz") as saved:
                                 reference = {k: saved[k] for k in ("rgb", "depth", "ground")}
@@ -231,6 +303,10 @@ def _run_replay(payload: dict[str, Any]) -> None:
                                     gs_alpha,
                                     payload["tolerance_m"],
                                     ground_photo,
+                                    median_depth=median_depths[cam][index]
+                                    if detail_tolerance is not None
+                                    else None,
+                                    detail_tolerance_m=detail_tolerance or 0.05,
                                 )
                             )
                             xyz = pose[:3, 3]
@@ -260,7 +336,7 @@ def _run_replay(payload: dict[str, Any]) -> None:
                                 else {}
                             )
                             baseline = rgb
-                            if cam == "third_person":
+                            if cam == "third_person" and foreground is not None:
                                 fg_depth = h5["sensors/fg_depth_third_person"][frame]
                                 fg_rgb = foreground.get_data(frame)
                                 raw_visible = robot_visibility_mask(
@@ -306,7 +382,7 @@ def _run_replay(payload: dict[str, Any]) -> None:
                                         robot_depth_m=fg_depth,
                                         robot_false_occlusion=false_occlusion,
                                     )
-                            elif "sensors/depth_front" in h5:
+                            elif cam == "cam_front" and "sensors/depth_front" in h5:
                                 recorded = h5["sensors/depth_front"][frame]
                                 valid = (
                                     near
@@ -331,6 +407,21 @@ def _run_replay(payload: dict[str, Any]) -> None:
                                     gs_median_depth_m=median_depths[cam][index],
                                     c2w_opencv=pose,
                                 )
+                                if scan is not None:
+                                    h, w = gs_depth.shape
+                                    audit_w, audit_h = max(1, w // 2), max(1, h // 2)
+                                    k = intrinsics[cam]
+                                    tls_scan_depth = project_tls_depth(
+                                        scan, pose, audit_w, audit_h,
+                                        2 * math.atan(w / (2 * k["fx"])),
+                                        2 * math.atan(h / (2 * k["fy"])),
+                                    )
+                                    u = ((np.arange(audit_w) + 0.5) * w / audit_w).astype(int)
+                                    v = ((np.arange(audit_h) + 0.5) * h / audit_h).astype(int)
+                                    row["tls_scan_depth"] = summarize_render_depth(
+                                        tls_scan_depth, gs_depth[np.ix_(v, u)], gs_alpha[np.ix_(v, u)]
+                                    )
+                                    evidence["tls_scan_depth_m"] = tls_scan_depth
                                 if ground_photo is not None:
                                     evidence.update(
                                         photo_ground_mask=ground_photo[1],
@@ -347,7 +438,13 @@ def _run_replay(payload: dict[str, Any]) -> None:
                             rows += 1
                             repaired_views.append(repaired)
                         if movie is not None:
-                            movie.append_data(np.concatenate(repaired_views, axis=1))
+                            if four_views:
+                                movie.append_data(np.concatenate([
+                                    np.concatenate(repaired_views[:2], axis=1),
+                                    np.concatenate(repaired_views[2:], axis=1),
+                                ], axis=0))
+                            else:
+                                movie.append_data(np.concatenate(repaired_views, axis=1))
 
     write_json(
         output / "summary.json",
@@ -355,10 +452,12 @@ def _run_replay(payload: dict[str, Any]) -> None:
             "source_run": payload["source"]["run_id"],
             "inputs": payload["source"]["inputs"],
             "source_git_commit": payload["source"].get("git_commit"),
+            "visual_scene_asset": str(visual_scene),
             "processed_camera_frames": rows,
             "low_altitude_previews": preview_count,
             "ground_range_m": payload["ground_range_m"],
             "depth_tolerance_m": payload["tolerance_m"],
+            "ground_detail_tolerance_m": detail_tolerance,
             "keyframe_png_columns": [
                 "original",
                 "static_tls_reference",
@@ -369,7 +468,9 @@ def _run_replay(payload: dict[str, Any]) -> None:
                 if photo_config
                 else {}
             ),
-            "video_columns": list(CAMERAS),
+            "cameras": list(cameras),
+            "video_layout": [list(cameras[:2]), list(cameras[2:])] if four_views else [list(cameras)],
+            **({"video_columns": list(cameras)} if not four_views else {}),
             "videos": videos,
         },
     )
@@ -382,6 +483,12 @@ def main() -> None:
     )
     parser.add_argument("--gpu", type=int, help="CUDA device index for the GS2D worker")
     parser.add_argument(
+        "--four-views", action="store_true", help="Render onboard front, back, left and right views"
+    )
+    parser.add_argument(
+        "--visual-run", type=Path, help="Use a reconstruction run in the same metric frame"
+    )
+    parser.add_argument(
         "--time", type=float, action="append", help="Video time in seconds, repeatable"
     )
     parser.add_argument(
@@ -391,6 +498,11 @@ def main() -> None:
         "--ground-texture",
         action="store_true",
         help="Project calibrated training photos onto TLS ground and repair its visual coverage",
+    )
+    parser.add_argument(
+        "--ground-detail-m",
+        type=float,
+        help="Blend medium-opacity ground where both 2DGS depths agree with TLS within this distance",
     )
     parser.add_argument("--output", type=Path, help="New report directory")
     parser.add_argument("--ground-range-m", type=float, default=8.0)
@@ -407,6 +519,8 @@ def main() -> None:
     source = _load_json(path)
     if source.get("op_name") != "gs2d.composite_demo":
         parser.error("Expected a saved gs2d.composite_demo request")
+    scene = Path(source["inputs"]["scene_asset"])
+    visual_scene = _matched_visual_scene(scene, args.visual_run) if args.visual_run else scene
     times = args.time or [0.0, 1.3, 1.5, 1.7, 4.5, 4.7, 4.9]
     if any(not math.isfinite(t) or t < 0 for t in times):
         parser.error("--time must be a finite nonnegative video timestamp")
@@ -414,6 +528,12 @@ def main() -> None:
         parser.error("Ground range and depth tolerance must be positive and finite")
     if args.gpu is not None and args.gpu < 0:
         parser.error("--gpu must be nonnegative")
+    if args.ground_detail_m is not None and (
+        not args.ground_texture
+        or not math.isfinite(args.ground_detail_m)
+        or not 0 < args.ground_detail_m <= args.depth_tolerance_m
+    ):
+        parser.error("--ground-detail-m requires --ground-texture and must be within the depth tolerance")
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     output = (
@@ -427,7 +547,6 @@ def main() -> None:
         scratch = Path(scratch_dir)
         photo_config = None
         if args.ground_texture:
-            scene = Path(source["inputs"]["scene_asset"])
             extra = _load_json(scene / "scene_graph.json")["extra"]
             if extra.get("collision_source") != "tls_hfield" or not extra.get("raw_capture_dir"):
                 parser.error("Ground textures require a TLS scene linked to its raw capture")
@@ -438,19 +557,23 @@ def main() -> None:
             texture.save(texture_path)
             photo_config = {"path": str(texture_path), "stats": stats}
             print(f"Ground photo coverage: {stats['atlas_covered_fraction']:.1%} of atlas", flush=True)
-        episodes = _prepare_reference(source, scratch, times, args.video)
+        cameras = ONBOARD_CAMERAS if args.four_views else CAMERAS
+        episodes = _prepare_reference(source, scratch, times, args.video, cameras)
         payload = scratch / "replay.json"
         write_json(
             payload,
             {
                 "source": source,
+                "visual_scene": str(visual_scene),
                 "references": str(scratch),
                 "output": str(scratch / "report"),
                 "episodes": episodes,
                 "video": args.video,
+                "cameras": list(cameras),
                 "ground_range_m": args.ground_range_m,
                 "tolerance_m": args.depth_tolerance_m,
                 "ground_texture": photo_config,
+                "ground_detail_tolerance_m": args.ground_detail_m,
             },
         )
         command = GS2DCompositeDemoOp().resolve_python_executable("gs2d")
