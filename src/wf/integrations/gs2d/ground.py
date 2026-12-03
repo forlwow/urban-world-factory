@@ -3,14 +3,38 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 
-def load_ground_height(spec_dir: Path, spec: dict[str, Any]) -> Callable[[float, float], float]:
-    """Sample the MuJoCo PNG heightfield in world XY, returning NaN outside its bounds."""
+@dataclass(frozen=True)
+class GroundSurface:
+    heights_m: np.ndarray
+    bounds_xy: tuple[float, float, float, float]
+
+    def height_at(self, xy: np.ndarray) -> np.ndarray:
+        """Sample the two MuJoCo triangles of each heightfield cell."""
+        x0, x1, y0, y1 = self.bounds_xy
+        rows, cols = self.heights_m.shape
+        u = (xy[..., 0] - x0) / (x1 - x0) * (cols - 1)
+        v = (xy[..., 1] - y0) / (y1 - y0) * (rows - 1)
+        inside = (0 <= u) & (u <= cols - 1) & (0 <= v) & (v <= rows - 1)
+        u, v = np.where(inside, u, 0.0), np.where(inside, v, 0.0)
+        i = np.minimum(u.astype(np.intp), cols - 2)
+        j = np.minimum(v.astype(np.intp), rows - 2)
+        fx, fy = u - i, v - j
+        grid = self.heights_m
+        z00, z10, z01, z11 = grid[j, i], grid[j, i + 1], grid[j + 1, i], grid[j + 1, i + 1]
+        lower = z00 + fx * (z10 - z00) + fy * (z11 - z10)
+        upper = z00 + fy * (z01 - z00) + fx * (z11 - z01)
+        return np.where(inside, np.where(fx >= fy, lower, upper), np.nan)
+
+
+def load_ground_surface(spec_dir: Path, spec: dict[str, Any]) -> GroundSurface:
+    """Read the same metric heightfield and XY extents used for MuJoCo contacts."""
     from imageio.v2 import imread
 
     png = np.asarray(imread(spec_dir / spec["hfield_file"]))
@@ -30,23 +54,15 @@ def load_ground_height(spec_dir: Path, spec: dict[str, Any]) -> Callable[[float,
     if span > 0:
         grid *= elevation / span
     grid += spec["z_min_m"]
-    rows, cols = grid.shape
+    return GroundSurface(
+        grid, (x_center - x_radius, x_center + x_radius, y_center - y_radius, y_center + y_radius)
+    )
 
-    def height(x: float, y: float) -> float:
-        u = (x - x_center + x_radius) / (2 * x_radius) * (cols - 1)
-        v = (y - y_center + y_radius) / (2 * y_radius) * (rows - 1)
-        if not (0 <= u <= cols - 1 and 0 <= v <= rows - 1):
-            return float("nan")
-        i, j = min(int(u), cols - 2), min(int(v), rows - 2)
-        fx, fy = u - i, v - j
-        z00, z10 = grid[j, i : i + 2]
-        z01, z11 = grid[j + 1, i : i + 2]
-        # Match the two triangles of the MuJoCo hfield cell.
-        if fx >= fy:
-            return float(z00 + fx * (z10 - z00) + fy * (z11 - z10))
-        return float(z00 + fy * (z01 - z00) + fx * (z11 - z01))
 
-    return height
+def load_ground_height(spec_dir: Path, spec: dict[str, Any]) -> Callable[[float, float], float]:
+    """Sample ground elevation at a world XY position."""
+    surface = load_ground_surface(spec_dir, spec)
+    return lambda x, y: float(surface.height_at(np.array([x, y])))
 
 
 def near_ground_mask(depth: np.ndarray, ground: np.ndarray, limit_m: float) -> np.ndarray:

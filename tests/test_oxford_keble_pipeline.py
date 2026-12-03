@@ -18,7 +18,8 @@ from wf.integrations.deeprobotics_s10.ext.s10_campus_cfg import (
     S10RolloutPlan,
     sample_command_at_time,
 )
-from wf.integrations.gs2d.ground import load_ground_height
+from wf.integrations.gs2d.ground import GroundSurface, load_ground_height
+from wf.integrations.gs2d.ground_texture import GroundTexture, build_ground_texture
 from wf.integrations.gs2d.replay import _compare_background
 from wf.integrations.gs2d.tls_depth import project_tls_depth, summarize_render_depth
 from wf.integrations.gs2d.worker import (
@@ -27,7 +28,10 @@ from wf.integrations.gs2d.worker import (
     zbuffer_composite_frame,
 )
 from wf.native.oxford_spires_ingest import (
+    CameraModel,
     FrameRecord,
+    _load_colmap_text,
+    _write_colmap_text,
     align_frames_to_gt_tum,
     build_hfield_and_boxes_from_cloud,
     compute_local_walkway_transform,
@@ -150,6 +154,8 @@ def test_oxford_ingest_and_tls_scene_asset(tmp_path: Path) -> None:
     assert raw_rec.meta.summary["num_train"] == 6
     assert raw_rec.meta.summary["num_eval"] == 2
     assert raw_rec.meta.summary["num_obstacle_boxes"] > 0
+    _, frames = _load_colmap_text(raw_rec.path / "colmap" / "sparse" / "0")
+    assert [f.image_id for f in frames] == list(range(1, 9))
 
     scene_op = reg.get("native.scene.tls_terrain")
     ctx2 = ExecutionContext(
@@ -287,6 +293,66 @@ def test_geometry_repair_replaces_color_and_depth_only_on_near_ground() -> None:
     np.testing.assert_allclose(fixed_alpha, [[1.0, 1.0, 1.0, 1.0, 1.0]])
     assert counts["gs_early_ground_pixels"] == 1
     assert counts["ground_replaced_pixels"] == 2
+
+
+def test_ground_texture_uses_visible_training_photo_texels(tmp_path: Path) -> None:
+    Image = pytest.importorskip("PIL.Image")
+    camera = CameraModel(1, "PINHOLE", 64, 64, [40.0, 40.0, 31.0, 29.0])
+    c2w = np.diag([1.0, -1.0, -1.0, 1.0])
+    c2w[2, 3] = 2.0
+    y, x = np.mgrid[-1.0:1.01:0.01, -1.0:1.01:0.01]
+    floor = np.stack([x, y, np.zeros_like(x)], axis=-1).reshape(-1, 3)
+    y, x = np.mgrid[-0.15:0.151:0.01, 0.18:0.421:0.01]
+    occluder = np.stack([x, y, np.ones_like(x)], axis=-1).reshape(-1, 3)
+    cloud = np.concatenate((floor, occluder)).astype(np.float32)
+    (tmp_path / "tls").mkdir()
+    np.save(tmp_path / "tls" / "cropped_local.npy", cloud)
+
+    names = ["0000_holdout.png", "eval_0001.png", "train_0002.png"]
+    frames = [FrameRecord(i, 1, name, c2w) for i, name in enumerate(names, start=1)]
+    _write_colmap_text(tmp_path / "colmap/sparse/0", {1: camera}, frames, floor[:10])
+    images = tmp_path / "images"
+    images.mkdir()
+    v, u = np.indices((camera.height, camera.width))
+    photographed_rgb = np.stack([3 * u, 2 * v, np.full_like(u, 70)], axis=-1).astype(np.uint8)
+    Image.fromarray(photographed_rgb).save(images / "train_0002.png")
+    # Evaluation images are deliberately absent from the baker's input image directory.
+    surface = GroundSurface(np.zeros((2, 2)), (-1.0, 1.0, -1.0, 1.0))
+    texture, stats = build_ground_texture(tmp_path, surface, texel_size_m=0.10)
+    assert stats["training_photos"] == stats["photos_with_texture_samples"] == 1
+
+    path = tmp_path / "texture.npz"
+    texture.save(path)
+    texture = GroundTexture.load(path)
+    rgb, visible = texture.project(
+        np.full((1, 3), 2.0),
+        np.ones((1, 3), dtype=bool),
+        c2w,
+        {"fx": 10 / 3, "fy": 10 / 3, "cx": 1.5, "cy": 0.5},
+    )
+    assert visible.tolist() == [[True, True, False]]
+    np.testing.assert_array_equal(rgb[0, 1], photographed_rgb[29, 31])
+    np.testing.assert_array_equal(rgb[0, 0], photographed_rgb[29, 19])
+
+
+def test_textured_ground_tracks_holes_late_hits_and_aligned_detail() -> None:
+    rgb = np.zeros((1, 6, 3), dtype=np.uint8)
+    depth = np.array([[8.0, 2.5, 1.0, 2.01, 8.0, 8.0]])
+    alpha = np.array([[0.08, 1.0, 1.0, 0.99, 0.08, 0.08]])
+    ref_depth = np.full_like(depth, 2.0)
+    near = np.array([[True, True, True, True, True, False]])
+    photo = np.full_like(rgb, 100)
+    covered = np.array([[True, True, True, True, False, True]])
+    out_rgb, out_depth, out_alpha, counts, mask = _compare_background(
+        {"depth": ref_depth}, near, rgb, depth, alpha, 0.10, (photo, covered)
+    )
+
+    assert mask.tolist() == [[True, True, False, False, False, False]]
+    np.testing.assert_array_equal(out_depth, [[2.0, 2.0, 1.0, 2.01, 8.0, 8.0]])
+    np.testing.assert_array_equal(out_alpha, [[1.0, 1.0, 1.0, 0.99, 0.08, 0.08]])
+    np.testing.assert_array_equal(out_rgb[0, :, 0], [100, 100, 0, 65, 0, 0])
+    assert counts["photo_ground_holes_filled"] == counts["photo_ground_late_hits_fixed"] == 1
+    assert counts["photo_ground_detail_pixels"] == 1
 
 
 def test_default_data_root_layout_a(monkeypatch: pytest.MonkeyPatch) -> None:

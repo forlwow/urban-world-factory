@@ -1,4 +1,4 @@
-"""Compare and repair v4 ground pixels using existing scene and rollout artifacts."""
+"""Compare and repair ground pixels using existing scene and rollout artifacts."""
 
 from __future__ import annotations
 
@@ -20,8 +20,10 @@ from wf.core.storage import write_json
 from wf.integrations.gs2d.ground import (
     ground_replacement_mask,
     load_ground_height,
+    load_ground_surface,
     near_ground_mask,
 )
+from wf.integrations.gs2d.ground_texture import GroundTexture, build_ground_texture
 from wf.integrations.gs2d.op import GS2DCompositeDemoOp
 from wf.integrations.gs2d.worker import (
     REPO_ROOT,
@@ -86,26 +88,48 @@ def _compare_background(
     gs_depth: np.ndarray,
     gs_alpha: np.ndarray,
     tolerance_m: float,
+    ground_photo: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any], np.ndarray]:
-    """Repair RGB and depth together on mismatched nearby TLS ground rays."""
+    """Repair nearby TLS ground rays and transfer photo detail on aligned ground."""
     ref_depth = reference["depth"]
-    replace = ground_replacement_mask(near, ref_depth, gs_depth, gs_alpha, tolerance_m)
     rgb = gs_rgb.copy()
     depth = gs_depth.copy()
     alpha = gs_alpha.copy()
-    rgb[replace], depth[replace], alpha[replace] = (
-        reference["rgb"][replace],
-        ref_depth[replace],
-        1.0,
-    )
-
     valid = near & np.isfinite(gs_depth) & (gs_depth > 0.05) & (gs_alpha >= 0.5)
-    residual = gs_depth[valid] - ref_depth[valid]
+    with np.errstate(invalid="ignore"):
+        difference = gs_depth - ref_depth
+    residual = difference[valid]
+    early = valid & (difference < -tolerance_m)
+    late = valid & (difference > tolerance_m)
+    missing = near & ~valid
+    photo_metrics: dict[str, int] = {}
+    if ground_photo is None:
+        replace = ground_replacement_mask(near, ref_depth, gs_depth, gs_alpha, tolerance_m)
+        source_color = reference["rgb"]
+    else:
+        photo_rgb, photo_covered = ground_photo
+        supported = near & photo_covered
+        # Opaque 2DGS surfaces in front of the TLS ground can be real obstacles.
+        replace = supported & (missing | late)
+        aligned = supported & valid & ~early & ~late & (gs_alpha >= 0.95)
+        rgb[aligned] = np.rint(0.35 * rgb[aligned] + 0.65 * photo_rgb[aligned]).astype(np.uint8)
+        source_color = photo_rgb
+        photo_metrics = {
+            "photo_ground_covered_pixels": int(supported.sum()),
+            "photo_ground_holes_filled": int((replace & missing).sum()),
+            "photo_ground_late_hits_fixed": int((replace & late).sum()),
+            "photo_ground_detail_pixels": int(aligned.sum()),
+        }
+    rgb[replace], depth[replace], alpha[replace] = source_color[replace], ref_depth[replace], 1.0
+
     metrics = {
         "tls_near_ground_pixels": int(near.sum()),
         "gs_valid_ground_pixels": int(valid.sum()),
-        "gs_early_ground_pixels": int(np.count_nonzero(residual < -tolerance_m)),
+        "gs_early_ground_pixels": int(early.sum()),
+        "gs_late_ground_pixels": int(late.sum()),
+        "gs_missing_ground_pixels": int(missing.sum()),
         "ground_replaced_pixels": int(replace.sum()),
+        **photo_metrics,
         "gs_minus_tls_depth_percentiles_m": np.percentile(residual, [10, 50, 90]).tolist()
         if residual.size
         else None,
@@ -127,6 +151,8 @@ def _run_replay(payload: dict[str, Any]) -> None:
     iteration = int(extra["gs2d_iteration"])
     gs2d_repo = REPO_ROOT / "third_party/repos/gs2d"
     depth_bias = float(payload["source"]["params"].get("depth_bias_m", 0.25))
+    photo_config = payload.get("ground_texture")
+    texture = GroundTexture.load(Path(photo_config["path"])) if photo_config else None
 
     preview_count = write_low_altitude_audit(
         gs2d_repo, model_dir, iteration, spec_path, output / "low_alt_audit"
@@ -149,9 +175,11 @@ def _run_replay(payload: dict[str, Any]) -> None:
                 stack.callback(foreground.close)
                 movie = None
                 if payload["video"]:
-                    movie_path = ep_out / "tls_ground_demo.mp4"
+                    name = "tls_textured_demo.mp4" if texture is not None else "tls_ground_demo.mp4"
+                    movie_path = ep_out / name
+                    video_options = {"codec": "libx264", "quality": 8} if texture is not None else {}
                     movie = stack.enter_context(
-                        get_writer(str(movie_path), fps=fps, macro_block_size=1)
+                        get_writer(str(movie_path), fps=fps, macro_block_size=1, **video_options)
                     )
                     videos.append(str(movie_path.relative_to(output)))
 
@@ -188,12 +216,24 @@ def _run_replay(payload: dict[str, Any]) -> None:
                             near = near_ground_mask(
                                 reference["depth"], reference["ground"], payload["ground_range_m"]
                             )
+                            pose = poses[cam][index]
+                            ground_photo = (
+                                texture.project(reference["depth"], near, pose, intrinsics[cam])
+                                if texture is not None
+                                else None
+                            )
                             repaired, fixed_depth, fixed_alpha, counts, repair_mask = (
                                 _compare_background(
-                                    reference, near, rgb, gs_depth, gs_alpha, payload["tolerance_m"]
+                                    reference,
+                                    near,
+                                    rgb,
+                                    gs_depth,
+                                    gs_alpha,
+                                    payload["tolerance_m"],
+                                    ground_photo,
                                 )
                             )
-                            xyz = poses[cam][index][:3, 3]
+                            xyz = pose[:3, 3]
                             ground_z = height_at(float(xyz[0]), float(xyz[1]))
                             row = {
                                 "episode": episode.name,
@@ -235,11 +275,11 @@ def _run_replay(payload: dict[str, Any]) -> None:
                                     depth_bias_m=depth_bias,
                                     bg_alpha=fixed_alpha,
                                 )
-                                # Use the physical road for the near-ground depth test, even
-                                # when its visual color is already consistent with the 2DGS pass.
-                                fixed_visible[near] = robot_visibility_mask(
-                                    fg_depth, reference["depth"]
-                                )[near]
+                                if texture is None:
+                                    # The TLS diagnostic uses physical road visibility on all near rays.
+                                    fixed_visible[near] = robot_visibility_mask(
+                                        fg_depth, reference["depth"]
+                                    )[near]
                                 false_occlusion = near & tls_visible & ~raw_visible
                                 visible_on_ground = int((near & tls_visible).sum())
                                 row["robot_tls_visible_pixels_on_ground"] = visible_on_ground
@@ -254,6 +294,10 @@ def _run_replay(payload: dict[str, Any]) -> None:
                                 row["robot_pixels_recovered"] = int(
                                     (false_occlusion & fixed_visible).sum()
                                 )
+                                if texture is not None:
+                                    row["robot_false_occlusion_pixels_after_texture"] = int(
+                                        (near & tls_visible & ~fixed_visible).sum()
+                                    )
                                 baseline = rgb.copy()
                                 baseline[raw_visible] = fg_rgb[raw_visible]
                                 repaired[fixed_visible] = fg_rgb[fixed_visible]
@@ -285,8 +329,14 @@ def _run_replay(payload: dict[str, Any]) -> None:
                             if evidence:
                                 evidence.update(
                                     gs_median_depth_m=median_depths[cam][index],
-                                    c2w_opencv=poses[cam][index],
+                                    c2w_opencv=pose,
                                 )
+                                if ground_photo is not None:
+                                    evidence.update(
+                                        photo_ground_mask=ground_photo[1],
+                                        repaired_depth_m=fixed_depth,
+                                        repaired_alpha=fixed_alpha,
+                                    )
                                 prefix = ep_out / f"{cam}_{frame:05d}"
                                 np.savez_compressed(prefix.with_suffix(".npz"), **evidence)
                                 imwrite(
@@ -309,7 +359,16 @@ def _run_replay(payload: dict[str, Any]) -> None:
             "low_altitude_previews": preview_count,
             "ground_range_m": payload["ground_range_m"],
             "depth_tolerance_m": payload["tolerance_m"],
-            "keyframe_png_columns": ["original", "static_tls_reference", "tls_ground_repair"],
+            "keyframe_png_columns": [
+                "original",
+                "static_tls_reference",
+                "tls_photo_ground_repair" if texture is not None else "tls_ground_repair",
+            ],
+            **(
+                {"ground_texture": photo_config["stats"], "low_altitude_preview_source": "raw_2dgs"}
+                if photo_config
+                else {}
+            ),
             "video_columns": list(CAMERAS),
             "videos": videos,
         },
@@ -327,6 +386,11 @@ def main() -> None:
     )
     parser.add_argument(
         "--video", action="store_true", help="Replay all frames and write a repaired demo"
+    )
+    parser.add_argument(
+        "--ground-texture",
+        action="store_true",
+        help="Project calibrated training photos onto TLS ground and repair its visual coverage",
     )
     parser.add_argument("--output", type=Path, help="New report directory")
     parser.add_argument("--ground-range-m", type=float, default=8.0)
@@ -361,6 +425,19 @@ def main() -> None:
     os.environ.setdefault("MUJOCO_GL", "egl")
     with tempfile.TemporaryDirectory(prefix=".geometry_replay_", dir=output.parent) as scratch_dir:
         scratch = Path(scratch_dir)
+        photo_config = None
+        if args.ground_texture:
+            scene = Path(source["inputs"]["scene_asset"])
+            extra = _load_json(scene / "scene_graph.json")["extra"]
+            if extra.get("collision_source") != "tls_hfield" or not extra.get("raw_capture_dir"):
+                parser.error("Ground textures require a TLS scene linked to its raw capture")
+            spec_path = scene / extra["terrain_spec_relpath"]
+            surface = load_ground_surface(spec_path.parent, _load_json(spec_path))
+            texture, stats = build_ground_texture(Path(extra["raw_capture_dir"]), surface)
+            texture_path = scratch / "ground_texture.npz"
+            texture.save(texture_path)
+            photo_config = {"path": str(texture_path), "stats": stats}
+            print(f"Ground photo coverage: {stats['atlas_covered_fraction']:.1%} of atlas", flush=True)
         episodes = _prepare_reference(source, scratch, times, args.video)
         payload = scratch / "replay.json"
         write_json(
@@ -373,6 +450,7 @@ def main() -> None:
                 "video": args.video,
                 "ground_range_m": args.ground_range_m,
                 "tolerance_m": args.depth_tolerance_m,
+                "ground_texture": photo_config,
             },
         )
         command = GS2DCompositeDemoOp().resolve_python_executable("gs2d")

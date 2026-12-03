@@ -7,8 +7,8 @@
 #   bash envs/gs2d/setup_4090_env.sh
 #   python scripts/setup_third_party.py gs2d
 #   wf run recipes/w3_oxford_keble_demo.yaml --gpu 1 --run-id W03_keble04_demo_v5 --resume
-# Replay the existing rollout in the MuJoCo/world environment. Add --video for a full terrain-repaired demo.
-#   python -m wf.integrations.gs2d.replay "${WM_DATA_ROOT:-../data}/02_runs/W03_keble04_demo_v4" --gpu 1
+# Reuse the trained v5 scene, capture and rollout to render photographic TLS ground:
+#   python -m wf.integrations.gs2d.replay "${WM_DATA_ROOT:-../data}/02_runs/W03_keble04_demo_v5" --gpu 1 --ground-texture --video
 name: w3_oxford_keble_demo
 description: Full Oxford Spires Keble 04 2DGS reconstruction, low-altitude audit & S10 depth-composited Demo.
 robot_config: configs/robots/lynx_s10.yaml

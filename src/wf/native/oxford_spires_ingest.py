@@ -344,9 +344,16 @@ def _load_colmap_text(sparse_dir: Path) -> tuple[dict[int, CameraModel], list[Fr
         cameras[cid] = CameraModel(camera_id=cid, model=model, width=w, height=h, params=params)
 
     frames: list[FrameRecord] = []
-    lines = [ln.strip() for ln in img_txt.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    for idx in range(0, len(lines), 2):
-        toks = lines[idx].split()
+    lines = iter(
+        line for line in img_txt.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    for pose_line in lines:
+        if not pose_line.strip():
+            continue
+        # The exported poses have an empty 2D observation line for every image.
+        next(lines, None)
+        toks = pose_line.split()
         img_id = int(toks[0])
         qvec = np.array([float(toks[1]), float(toks[2]), float(toks[3]), float(toks[4])], dtype=np.float64)
         tvec = np.array([float(toks[5]), float(toks[6]), float(toks[7])], dtype=np.float64)
