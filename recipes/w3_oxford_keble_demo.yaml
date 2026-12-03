@@ -7,8 +7,10 @@
 #   bash envs/gs2d/setup_4090_env.sh
 #   python scripts/setup_third_party.py gs2d
 #   wf run recipes/w3_oxford_keble_demo.yaml --gpu 1 --run-id W03_keble04_demo_v5 --resume
-# Reuse the trained v5 scene, capture and rollout to render photographic TLS ground:
-#   python -m wf.integrations.gs2d.replay "${WM_DATA_ROOT:-../data}/02_runs/W03_keble04_demo_v5" --gpu 1 --ground-texture --video
+# Reuse the trained v5 scene/capture and side_ab visual model to render photographic TLS ground:
+#   python -m wf.integrations.gs2d.replay "${WM_DATA_ROOT:-../data}/02_runs/W03_keble04_demo_v5" \
+#     --visual-run "${WM_DATA_ROOT:-../data}/02_runs/W03_keble04_side_ab" \
+#     --ground-texture --ground-detail-m 0.05 --video --gpu 1
 name: w3_oxford_keble_demo
 description: Full Oxford Spires Keble 04 2DGS reconstruction, low-altitude audit & S10 depth-composited Demo.
 robot_config: configs/robots/lynx_s10.yaml
@@ -60,7 +62,7 @@ steps:
     inputs_from: [recon_gs2d]
     params:
       num_episodes: 1
-      episode_duration_s: 7.0
+      episode_duration_s: 20.0
       fps: 15.0
       render_wh: [640, 480]
       enable_cameras: true
@@ -70,8 +72,9 @@ steps:
       lidar_horizontal_rays: 60
       gait_mode: basic
       policy: pretrained_onnx
+      heading_hold_kp: 0.6
       command_profiles:
-        - courtyard_cruise_turn_stop
+        - courtyard_forward_spin360_reverse
 
   - id: verify_phys
     op: native.verify.physics_rules

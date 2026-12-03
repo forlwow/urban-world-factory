@@ -61,6 +61,21 @@ def _matched_visual_scene(base_scene: Path, visual_run: Path) -> Path:
     return candidate
 
 
+def _ground_texture_capture_dir(scene: Path, visual_scene: Path) -> Path:
+    extra = _load_json(scene / "scene_graph.json")["extra"]
+    if extra.get("collision_source") != "tls_hfield":
+        raise ValueError("Ground textures require a TLS scene linked to its raw capture")
+    visual_extra = (
+        extra
+        if visual_scene == scene
+        else _load_json(visual_scene / "scene_graph.json")["extra"]
+    )
+    capture = visual_extra.get("raw_capture_dir") or extra.get("raw_capture_dir")
+    if not capture:
+        raise ValueError("Ground textures require a TLS scene linked to its raw capture")
+    return Path(capture)
+
+
 def _prepare_reference(
     source: dict[str, Any],
     scratch: Path,
@@ -548,15 +563,22 @@ def main() -> None:
         photo_config = None
         if args.ground_texture:
             extra = _load_json(scene / "scene_graph.json")["extra"]
-            if extra.get("collision_source") != "tls_hfield" or not extra.get("raw_capture_dir"):
-                parser.error("Ground textures require a TLS scene linked to its raw capture")
+            try:
+                texture_capture = _ground_texture_capture_dir(scene, visual_scene)
+            except ValueError as exc:
+                parser.error(str(exc))
             spec_path = scene / extra["terrain_spec_relpath"]
             surface = load_ground_surface(spec_path.parent, _load_json(spec_path))
-            texture, stats = build_ground_texture(Path(extra["raw_capture_dir"]), surface)
+            texture, stats = build_ground_texture(texture_capture, surface)
+            stats["raw_capture_dir"] = str(texture_capture)
             texture_path = scratch / "ground_texture.npz"
             texture.save(texture_path)
             photo_config = {"path": str(texture_path), "stats": stats}
-            print(f"Ground photo coverage: {stats['atlas_covered_fraction']:.1%} of atlas", flush=True)
+            print(
+                f"Ground photo coverage: {stats['atlas_covered_fraction']:.1%} of atlas "
+                f"({stats['photos_with_texture_samples']}/{stats['training_photos']} photos)",
+                flush=True,
+            )
         cameras = ONBOARD_CAMERAS if args.four_views else CAMERAS
         episodes = _prepare_reference(source, scratch, times, args.video, cameras)
         payload = scratch / "replay.json"

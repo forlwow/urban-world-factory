@@ -293,6 +293,15 @@ DEFAULT_COMMAND_PROFILES: dict[str, list[CommandSegment]] = {
         CommandSegment(2.0, 0.65, 0.0, 0.30),
         CommandSegment(1.6, 0.0, 0.0, 0.0),
     ],
+    "courtyard_forward_spin360_reverse": [
+        CommandSegment(0.5, 0.0, 0.0, 0.0),
+        CommandSegment(4.5, 0.85, 0.0, 0.0),
+        CommandSegment(0.5, 0.0, 0.0, 0.0),
+        CommandSegment(8.5, 0.0, 0.0, 0.80),
+        CommandSegment(1.0, 0.0, 0.0, 0.0),
+        CommandSegment(4.5, -0.65, 0.0, 0.0),
+        CommandSegment(0.5, 0.0, 0.0, 0.0),
+    ],
 }
 
 

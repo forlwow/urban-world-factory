@@ -20,7 +20,7 @@ from wf.integrations.deeprobotics_s10.ext.s10_campus_cfg import (
 )
 from wf.integrations.gs2d.ground import GroundSurface, load_ground_height
 from wf.integrations.gs2d.ground_texture import GroundTexture, build_ground_texture
-from wf.integrations.gs2d.replay import _compare_background
+from wf.integrations.gs2d.replay import _compare_background, _ground_texture_capture_dir
 from wf.integrations.gs2d.tls_depth import project_tls_depth, summarize_render_depth
 from wf.integrations.gs2d.view_ab import make_view_ab_recipe
 from wf.integrations.gs2d.worker import (
@@ -663,5 +663,59 @@ def test_spawn_offset_and_conda_auto_discovery(tmp_path: Path, monkeypatch: pyte
     gs2d_op = discover_all_ops().get("gs2d.reconstruct")
     resolved = gs2d_op.resolve_python_executable("gs2d")
     assert resolved == [str(fake_py)]
+
+
+def test_forward_spin360_reverse_profile_and_visual_texture_capture(tmp_path: Path) -> None:
+    """Verify 20s forward -> 360 deg turn -> reverse profile & visual-run ground texture source."""
+    profile_name = "courtyard_forward_spin360_reverse"
+    assert profile_name in DEFAULT_COMMAND_PROFILES
+    segments = DEFAULT_COMMAND_PROFILES[profile_name]
+    total_duration = sum(seg.duration_s for seg in segments)
+    assert total_duration == pytest.approx(20.0)
+    total_yaw_rad = sum(seg.duration_s * seg.wz for seg in segments)
+    assert total_yaw_rad >= 2.0 * math.pi  # full 360 deg commanded spin
+
+    assert sample_command_at_time(profile_name, 0.2).tolist() == [0.0, 0.0, 0.0]
+    fwd = sample_command_at_time(profile_name, 2.5)
+    assert fwd[0] > 0.5 and fwd[2] == 0.0
+    assert sample_command_at_time(profile_name, 5.2).tolist() == [0.0, 0.0, 0.0]
+    spin = sample_command_at_time(profile_name, 9.5)
+    assert spin[0] == 0.0 and spin[2] > 0.5
+    assert sample_command_at_time(profile_name, 14.5).tolist() == [0.0, 0.0, 0.0]
+    rev = sample_command_at_time(profile_name, 17.0)
+    assert rev[0] < -0.4 and rev[2] == 0.0
+    assert sample_command_at_time(profile_name, 19.8).tolist() == [0.0, 0.0, 0.0]
+
+    # When --visual-run is provided, ground texture baking prefers visual_scene's raw_capture_dir.
+    base_scene = tmp_path / "base_scene"
+    visual_scene = tmp_path / "visual_scene"
+    base_scene.mkdir()
+    visual_scene.mkdir()
+    (base_scene / "scene_graph.json").write_text(
+        json.dumps({"extra": {"collision_source": "tls_hfield", "raw_capture_dir": "/tmp/base_cap"}}),
+        encoding="utf-8",
+    )
+    (visual_scene / "scene_graph.json").write_text(
+        json.dumps({"extra": {"collision_source": "tls_hfield", "raw_capture_dir": "/tmp/side_cap"}}),
+        encoding="utf-8",
+    )
+    assert _ground_texture_capture_dir(base_scene, base_scene) == Path("/tmp/base_cap")
+    assert _ground_texture_capture_dir(base_scene, visual_scene) == Path("/tmp/side_cap")
+
+    # Falls back to base_scene if visual_scene lacks raw_capture_dir.
+    (visual_scene / "scene_graph.json").write_text(
+        json.dumps({"extra": {"collision_source": "tls_hfield"}}),
+        encoding="utf-8",
+    )
+    assert _ground_texture_capture_dir(base_scene, visual_scene) == Path("/tmp/base_cap")
+
+    # Rejects non-TLS scenes.
+    (base_scene / "scene_graph.json").write_text(
+        json.dumps({"extra": {"collision_source": "gs2d_tsdf", "raw_capture_dir": "/tmp/base_cap"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="TLS scene"):
+        _ground_texture_capture_dir(base_scene, visual_scene)
+
 
 
