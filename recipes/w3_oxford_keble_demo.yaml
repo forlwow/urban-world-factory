@@ -1,0 +1,96 @@
+# Week 3-4 single-GPU RTX 4090 end-to-end recipe:
+# Oxford Spires Keble 04 -> 2DGS + TLS metric alignment + S10 0.45m low-altitude audit
+# -> MuJoCo S10 straight/turn/stop rollout -> same-pose 2DGS Z-buffer composited Demo video.
+#
+# Usage on RTX 4090 server (no manual export needed — conda envs & ../data auto-discovered):
+#   python scripts/fetch_oxford_spires_keble04.py
+#   bash envs/gs2d/setup_4090_env.sh
+#   python scripts/setup_third_party.py gs2d
+#   wf run recipes/w3_oxford_keble_demo.yaml --gpu 1 --run-id W03_keble04_demo_closed_loop --resume
+# Reuse the trained v5 scene/capture and side_ab visual model to render photographic TLS ground:
+#   python -m wf.integrations.gs2d.replay "${WM_DATA_ROOT:-../data}/02_runs/W03_keble04_demo_v5" \
+#     --visual-run "${WM_DATA_ROOT:-../data}/02_runs/W03_keble04_side_ab" \
+#     --ground-texture --ground-detail-m 0.05 --video --gpu 1
+name: w3_oxford_keble_demo
+description: Full Oxford Spires Keble 04 2DGS reconstruction, low-altitude audit & S10 depth-composited Demo.
+robot_config: configs/robots/lynx_s10.yaml
+scene_config: configs/scenes/campus_stairs.yaml
+
+steps:
+  - id: ingest
+    op: native.ingest.oxford_spires
+    params:
+      scene_id: oxford_keble_04
+      max_frames: 360
+      walkway_length_m: 20.0
+      spawn_offset_m: 4.5
+      use_full_courtyard_for_gs: true
+      gs_courtyard_radius_m: 22.0
+      max_gs_frames: 320
+      gs_tls_margin_m: 20.0
+      gs_max_init_points: 100000
+      roi_margin_m: 6.0
+      hfield_cell_m: 0.05
+      obstacle_min_h_m: 0.25
+      box_cell_m: 0.40
+
+  - id: recon_gs2d
+    op: gs2d.reconstruct
+    inputs_from: [ingest]
+    params:
+      scene_id: oxford_keble_04
+      iterations: 30000
+      resolution_scale: 1
+      lambda_dist: 10.0
+      percent_dense: 0.004
+      densify_grad_threshold: 0.00015
+      opacity_reset_interval: 6000
+      densify_until_iter: 20000
+      data_device: cpu
+      tls_depth_weight: 0.15
+      tls_virtual_every: 4
+      depth_trunc_m: 15.0
+      mesh_voxel_size_m: 0.05
+      mesh_sdf_trunc_m: 0.25
+      mesh_depth_ratio: 1.0
+      collision_source: tls_hfield  # Switch to "gs2d_tsdf" for 2DGS-vs-TLS collision comparison
+      audit_cam_height_m: 0.45
+      audit_step_m: 1.5
+
+  - id: sim_s10
+    op: deeprobotics_s10.mujoco_rollout
+    inputs_from: [recon_gs2d]
+    params:
+      num_episodes: 1
+      episode_duration_s: 26.0
+      fps: 15.0
+      render_wh: [640, 480]
+      enable_cameras: true
+      enable_lidars: true
+      export_fg_depth: true
+      lidar_channels: 16
+      lidar_horizontal_rays: 60
+      gait_mode: basic
+      policy: pretrained_onnx
+      heading_hold_kp: 0.6
+      closed_loop_spin: true
+      spin_timeout_s: 15.0
+      contact_diagnostics: true
+      command_profiles:
+        - courtyard_forward_spin360_reverse
+
+  - id: verify_phys
+    op: native.verify.physics_rules
+    inputs_from: [sim_s10]
+    params:
+      max_tilt_deg: 45.0
+      min_base_z_m: 0.08
+      max_speed_mps: 6.0
+
+  - id: composite_demo
+    op: gs2d.composite_demo
+    inputs_from: [recon_gs2d, sim_s10]
+    params:
+      depth_bias_m: 0.25
+      ground_texture: true
+      ground_photo_weight: 1.0
