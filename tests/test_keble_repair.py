@@ -169,3 +169,52 @@ def test_contact_diagnostics_distinguish_wheel_floor_and_body_wall() -> None:
     assert counts[0] > 0 and counts[3] > 0
     assert any(event[0] == CONTACT_CLASSES[3] for event in audit.events[0]["pairs"])
     assert result["robot/base_ground_clearance_valid"][0]
+
+
+def test_project_tls_depth_rejects_wall_see_through_leaks_and_preserves_open_far_wall() -> None:
+    from wf.integrations.gs2d.tls_depth import project_tls_depth
+
+    w, h = 40, 24
+    fov = math.pi / 2
+    u, v = np.meshgrid(np.arange(w), np.arange(h))
+    fx = w / (2 * math.tan(fov / 2))
+    fy = h / (2 * math.tan(fov / 2))
+    rays = np.stack([(u + 0.5 - w / 2) / fx, (v + 0.5 - h / 2) / fy, np.ones_like(u)], axis=-1)
+
+    # Foreground 3 m wall on left half (u in 2..20) with a 3-px vertical slit at u in 10..12
+    # where a 25 m interior back wall bleeds through; open far 25 m courtyard wall on right (u in 21..37).
+    fg_mask = (v >= 2) & (v <= 21) & (u >= 2) & (u <= 20) & ~((u >= 10) & (u <= 12))
+    bg_mask = (v >= 2) & (v <= 21) & (u >= 10) & (u <= 37)
+    pts = np.concatenate([
+        (rays[fg_mask] * 3.0).reshape(-1, 3),
+        (rays[bg_mask] * 25.0).reshape(-1, 3),
+    ]).astype(np.float32)
+
+    depth = project_tls_depth(pts, np.eye(4), w, h, fov, fov, max_depth_m=40.0)
+    assert np.isfinite(depth[10, 6]) and depth[10, 6] == pytest.approx(3.0)
+    # Interior 25 m wall bleeding through the 3-px crack inside the 3 m wall must be rejected.
+    assert np.isnan(depth[10, 10:13]).all()
+    # True one-sided silhouette and open far 25 m courtyard wall must be preserved.
+    assert depth[10, 21] == pytest.approx(25.0)
+    assert depth[10, 30] == pytest.approx(25.0)
+
+
+def test_tls_depth_loss_bounds_far_outliers_if_torch_installed() -> None:
+    torch = pytest.importorskip("torch")
+    from wf.integrations.gs2d.tls_depth import tls_depth_loss
+
+    pixels = torch.tensor([0])
+    near_loss = tls_depth_loss(
+        {"surf_depth": torch.tensor([1.0]), "rend_alpha": torch.tensor([1.0])},
+        pixels,
+        torch.tensor([1.5]),
+    )
+    far_outlier = tls_depth_loss(
+        {"surf_depth": torch.tensor([3.0]), "rend_alpha": torch.tensor([1.0])},
+        pixels,
+        torch.tensor([30.0]),
+    )
+    assert float(near_loss) == pytest.approx(0.65, abs=1e-4)
+    assert float(far_outlier) < 3.0  # bounded relative loss instead of ~40 m linear blow-up
+
+

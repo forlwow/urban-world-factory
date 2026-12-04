@@ -170,10 +170,8 @@ def run_ab(
         previous = json.loads(provenance_file.read_text(encoding="utf-8"))
         if previous != provenance:
             raise ValueError("Choose a new run ID for changed experiment inputs")
-    else:
-        if (target / "manifest.json").exists():
-            raise ValueError("Choose an unused run ID for the visual TLS experiment")
-        write_json(provenance_file, provenance)
+    elif (target / "manifest.json").exists():
+        raise ValueError("Choose an unused run ID for the visual TLS experiment")
 
     if pcd is not None:
         wide = inputs / "visual_tls_points.npy"
@@ -192,6 +190,8 @@ def run_ab(
         if not view_file.is_file():
             write_json(view_file, {"views": _onboard_views(rollout, recon.params["scene_id"])})
         recon.params["tls_onboard_views"] = str(view_file)
+    if not provenance_file.is_file():
+        write_json(provenance_file, provenance)
 
     recipe.name = f"{recipe.name}_visual_tls"
     recipe.description = "Change visual TLS supervision while reusing the fixed RGB and collision capture."
@@ -230,7 +230,12 @@ def main() -> None:
         or args.gpu < 0
         or not math.isfinite(args.margin_m)
         or args.margin_m <= 0
-        or (args.wide_tls_pcd is None and args.onboard_run is None and not args.include_side_photo_depth)
+        or (
+            args.wide_tls_pcd is None
+            and args.onboard_run is None
+            and not args.include_side_photo_depth
+            and args.max_depth_m == 15.0
+        )
     ):
         parser.error("Supply a distinct run ID, a valid GPU and margin, and at least one ablation option")
     path = run_ab(

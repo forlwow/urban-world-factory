@@ -54,6 +54,31 @@ def project_tls_depth(
     for dy, dx in ((0, 1), (1, 0), (1, 2), (2, 1)):
         support += np.abs(pad[dy : dy + height, dx : dx + width] - z) <= tolerance
     z[support < 2] = np.nan
+
+    # Reject far background points bleeding through sparse gaps inside a closer
+    # foreground wall/archway/window while preserving true one-sided silhouettes.
+    radius = 4
+    z_inf = np.where(np.isfinite(z), z, np.inf)
+    pad_occ = np.pad(z_inf, radius, constant_values=np.inf)
+    left_min = np.minimum.reduce(
+        [pad_occ[radius : radius + height, radius - k : radius - k + width] for k in range(1, radius + 1)]
+    )
+    right_min = np.minimum.reduce(
+        [pad_occ[radius : radius + height, radius + k : radius + k + width] for k in range(1, radius + 1)]
+    )
+    up_min = np.minimum.reduce(
+        [pad_occ[radius - k : radius - k + height, radius : radius + width] for k in range(1, radius + 1)]
+    )
+    down_min = np.minimum.reduce(
+        [pad_occ[radius + k : radius + k + height, radius : radius + width] for k in range(1, radius + 1)]
+    )
+    with np.errstate(invalid="ignore"):
+        occ_limit = (z - 0.35) / 1.08
+        bracketed = (
+            ((left_min < occ_limit) & (right_min < occ_limit))
+            | ((up_min < occ_limit) & (down_min < occ_limit))
+        )
+    z[bracketed] = np.nan
     return z
 
 
@@ -79,8 +104,11 @@ def tls_depth_loss(render: dict[str, Any], pixels: Any, target_m: Any) -> Any:
 
     depth = render["surf_depth"].flatten()[pixels]
     alpha = render["rend_alpha"].flatten()[pixels].clamp(0.0, 1.0)
-    metric = F.smooth_l1_loss(depth, target_m, beta=0.10, reduction="none")
-    early = (target_m - depth - 0.10).clamp_min(0.0)
+    # Keep full metric sensitivity within 2 m for near-ground accuracy while normalizing
+    # far-background errors (15-40 m) so sparse far outliers cannot punch holes in near walls.
+    scale = (target_m / 2.0).clamp_min(1.0)
+    metric = F.smooth_l1_loss(depth / scale, target_m / scale, beta=0.10, reduction="none")
+    early = ((target_m - depth - 0.10) / scale).clamp(0.0, 1.0)
     return ((metric + 0.5 * early) * alpha.detach() + 0.3 * (1.0 - alpha)).mean()
 
 
@@ -180,6 +208,8 @@ class TLSDepthSupervision:
             print(f"[TLS depth] {enabled}/{len(views)} recorded S10 views enabled", flush=True)
         if not self.photo_refs or not self.low_refs:
             raise RuntimeError("TLS supervision found no usable photo or low-view depth references")
+        order = np.random.default_rng(0).permutation(len(self.low_refs))
+        self.low_refs = [self.low_refs[int(i)] for i in order]
         print(
             f"[TLS depth] {len(self.photo_refs)}/{len(train_cameras)} RGB views, "
             f"{len(self.low_refs)} route views, "
