@@ -348,6 +348,9 @@ class S10RolloutPlan:
         default_factory=lambda: ["stairs_climb", "s_curve_avoid", "lateral_and_spin", "stop_and_go"]
     )
     heading_hold_kp: float = 0.0  # >0 keeps straight heading on stairs/track tests
+    closed_loop_spin: bool = False
+    spin_timeout_s: float = 15.0
+    contact_diagnostics: bool = False
     export_fg_depth: bool = False  # Export robot-only RGB/depth & camera poses for 2DGS compositing
     seed: int = 42
 
@@ -362,6 +365,9 @@ class S10RolloutPlan:
             "command_profiles",
             ["stairs_climb", "s_curve_avoid", "lateral_and_spin", "stop_and_go"],
         )
+        spin_timeout = float(params.get("spin_timeout_s", 15.0))
+        if not math.isfinite(spin_timeout) or spin_timeout <= 0:
+            raise ValueError("spin_timeout_s must be positive and finite")
         return cls(
             num_episodes=int(params.get("num_episodes", 4)),
             episode_duration_s=float(params.get("episode_duration_s", 5.0)),
@@ -379,6 +385,9 @@ class S10RolloutPlan:
             strict_gait_policy=bool(params.get("strict_gait_policy", False)),
             command_profiles=[str(p) for p in profiles],
             heading_hold_kp=float(params.get("heading_hold_kp", 0.0)),
+            closed_loop_spin=bool(params.get("closed_loop_spin", False)),
+            spin_timeout_s=spin_timeout,
+            contact_diagnostics=bool(params.get("contact_diagnostics", False)),
             export_fg_depth=bool(params.get("export_fg_depth", False)),
             seed=int(params.get("seed", 42)),
         )

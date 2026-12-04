@@ -26,11 +26,15 @@ def project_tls_depth(
     height: int,
     fovx: float,
     fovy: float,
+    *,
+    max_depth_m: float = 15.0,
 ) -> np.ndarray:
     """Return camera-Z of locally supported TLS hits, with NaN for unknown rays."""
+    if not math.isfinite(max_depth_m) or max_depth_m <= 0.25:
+        raise ValueError("TLS depth limit must exceed 0.25 m")
     rotation = c2w[:3, :3].astype(np.float32)
     p = (points - c2w[:3, 3].astype(np.float32)) @ rotation
-    p = p[(p[:, 2] >= 0.25) & (p[:, 2] <= 15.0)]
+    p = p[(p[:, 2] >= 0.25) & (p[:, 2] <= max_depth_m)]
     x_over_z, y_over_z = (p[:, :2] / p[:, 2:3]).T
     # Match the 2DGS rasterizer's pixel centers and focal lengths.
     fx = width / (2 * math.tan(fovx / 2))
@@ -97,7 +101,15 @@ class TLSDepthSupervision:
             raise ValueError("Expected positive TLS depth weight and virtual camera interval")
         terrain_spec = Path(config["terrain_spec"])
         spec = json.loads(terrain_spec.read_text(encoding="utf-8"))
-        points = load_tls_points(terrain_spec.parent / "cropped_local.npy")
+        visual_path = config.get("tls_visual_points")
+        points = (
+            np.asarray(np.load(visual_path), dtype=np.float32)
+            if visual_path
+            else load_tls_points(terrain_spec.parent / "cropped_local.npy")
+        )
+        if points.ndim != 2 or points.shape[1] != 3 or not len(points) or not np.isfinite(points).all():
+            raise ValueError("Expected nonempty finite XYZ points for visual TLS supervision")
+        max_depth = float(config.get("tls_max_depth_m", 15.0))
         centerline = spec.get("walkway_waypoints_xyz")
         ground_height_at = load_ground_height(terrain_spec.parent, spec)
         print(f"[TLS depth] Projecting {len(points):,} TLS points into training and low views", flush=True)
@@ -108,7 +120,7 @@ class TLSDepthSupervision:
             w_full, h_full = cam.image_width, cam.image_height
             scale = min(1.0, 480 / max(w_full, h_full))
             w, h = max(1, round(scale * w_full)), max(1, round(scale * h_full))
-            depth = project_tls_depth(points, c2w, w, h, cam.FoVx, cam.FoVy)
+            depth = project_tls_depth(points, c2w, w, h, cam.FoVx, cam.FoVy, max_depth_m=max_depth)
             y, x = np.nonzero(np.isfinite(depth))
             if x.size < 64:
                 return None
@@ -150,6 +162,22 @@ class TLSDepthSupervision:
                 samples = reference(camera, c2w)
                 if samples is not None:
                     self.low_refs.append((camera, samples))
+        views_path = config.get("tls_onboard_views")
+        if views_path:
+            views = json.loads(Path(views_path).read_text(encoding="utf-8"))["views"]
+            before = len(self.low_refs)
+            for view in views:
+                c2w = np.asarray(view["c2w_opencv"])
+                camera = make_gs2d_camera(
+                    MiniCam, c2w, view["width"], view["height"], view["fx"], view["fy"]
+                )
+                samples = reference(camera, c2w)
+                if samples is not None:
+                    self.low_refs.append((camera, samples))
+            enabled = len(self.low_refs) - before
+            if not enabled:
+                raise RuntimeError("No recorded S10 views have usable TLS depth samples")
+            print(f"[TLS depth] {enabled}/{len(views)} recorded S10 views enabled", flush=True)
         if not self.photo_refs or not self.low_refs:
             raise RuntimeError("TLS supervision found no usable photo or low-view depth references")
         print(

@@ -24,6 +24,12 @@ from wf.core.artifacts import (
     EpisodeMetaContract,
 )
 from wf.core.storage import DataRootManager, write_episode_dir, write_json
+from wf.integrations.deeprobotics_s10.closed_loop import (
+    SPIN_PROFILE,
+    SpinPhase,
+    SpinReverseController,
+)
+from wf.integrations.deeprobotics_s10.contact_audit import CONTACT_CLASSES, ContactAudit
 from wf.integrations.deeprobotics_s10.ext.s10_campus_cfg import (
     GAIT_MODE_CODES,
     POLICY_DECIMATION,
@@ -675,6 +681,13 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
             data.qpos[7:23] = dof_default_robot
             mujoco.mj_forward(model, data)
 
+            spin = (
+                SpinReverseController(spawn_yaw, plan.spin_timeout_s)
+                if plan.closed_loop_spin and profile == SPIN_PROFILE else None
+            )
+            contact_audit = ContactAudit(model, base_body_id, wheel_body_ids) if plan.contact_diagnostics else None
+            spin_phases: list[int] = []
+            spin_angles: list[float] = []
             last_action = np.zeros(16, dtype=np.float32)
 
             ts_list: list[float] = []
@@ -701,7 +714,9 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                 cmd = sample_command_at_time(profile, t_sec)
 
                 rot_w, yaw_now = _quat_wxyz_to_rotmat_and_yaw(data.qpos[3:7])
-                if plan.heading_hold_kp > 0.0 and abs(float(cmd[2])) < 1e-4:
+                if spin is not None:
+                    cmd = spin.step(t_sec, yaw_now, plan.heading_hold_kp)
+                elif plan.heading_hold_kp > 0.0 and abs(float(cmd[2])) < 1e-4:
                     yaw_err = _wrap_angle(spawn_yaw - yaw_now)
                     cmd[2] = float(np.clip(plan.heading_hold_kp * yaw_err, -0.8, 0.8))
 
@@ -736,9 +751,13 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                     data.ctrl[:] = tau
                     last_tau_robot = tau.astype(np.float32)
                     mujoco.mj_step(model, data)
+                    if contact_audit is not None:
+                        contact_audit.observe(data)
 
                 if p_step % record_stride == 0:
                     rot_rec, _ = _quat_wxyz_to_rotmat_and_yaw(data.qpos[3:7])
+                    if contact_audit is not None:
+                        contact_audit.record(data, len(ts_list))
                     ts_list.append(float(data.time))
                     base_pose_list.append(data.qpos[0:7].astype(np.float32).copy())
                     lin_vel_b = (rot_rec.T @ data.qvel[0:3].astype(np.float32)).astype(np.float32)
@@ -752,6 +771,9 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                     gyr_b = data.sensordata[gyro_adr : gyro_adr + 3].astype(np.float32)
                     imu_list.append(np.concatenate([acc_b, gyr_b]))
                     cmd_list.append(cmd.copy())
+                    if spin is not None:
+                        spin_phases.append(int(spin.phase))
+                        spin_angles.append(float(math.degrees(spin.turn_yaw_rad)))
 
                     if plan.export_fg_depth:
                         for cname, cid in cam_ids.items():
@@ -801,6 +823,8 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                             renderer.disable_depth_rendering()
                             fg_depth_tp_list.append(d_fg)
 
+            if contact_audit is not None:
+                contact_audit.record(data, None)
             num_recorded = len(ts_list)
             telemetry: dict[str, np.ndarray] = {
                 "timestamps": np.asarray(ts_list, dtype=np.float64),
@@ -814,6 +838,11 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                 "robot/action_cmd": np.asarray(cmd_list, dtype=np.float32),
                 "world/dynamic_actors": np.zeros((num_recorded, 0, 8), dtype=np.float32),
             }
+            if contact_audit is not None:
+                telemetry.update(contact_audit.telemetry())
+            if spin is not None:
+                telemetry["robot/spin_phase"] = np.asarray(spin_phases, dtype=np.uint8)
+                telemetry["robot/spin_accumulated_deg"] = np.asarray(spin_angles, dtype=np.float32)
             if depth_list:
                 telemetry["sensors/depth_front"] = np.asarray(depth_list, dtype=np.float16)
             if fg_depth_tp_list:
@@ -845,9 +874,45 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                     "export_fg_depth": plan.export_fg_depth,
                     "camera_intrinsics": cam_intrinsics,
                     "render_wh": list(plan.render_wh),
+                    **({"contact_classes": list(CONTACT_CLASSES)} if contact_audit is not None else {}),
+
+                    **({
+                        "spin_phases": {phase.name.lower(): int(phase) for phase in SpinPhase},
+                        "spin_completed": spin.phase is SpinPhase.DONE,
+                        "spin_final_phase": spin.phase.name.lower(),
+                        "spin_measured_deg": math.degrees(spin.full_turn_measured_rad)
+                        if spin.full_turn_measured_rad is not None else None,
+                        "reverse_entry_heading_error_deg": math.degrees(spin.reverse_entry_error_rad)
+                        if spin.reverse_entry_error_rad is not None else None,
+                    } if spin is not None else {}),
+
                 },
             )
             ep_dir = write_episode_dir(out_dir / ep_id, meta, telemetry)
+            if contact_audit is not None:
+                clearance_valid = telemetry["robot/base_ground_clearance_valid"]
+                clearances = telemetry["robot/base_ground_clearance_m"][clearance_valid]
+                report_dir = Path(req["run_dir"]) / "report" / "diagnostics"
+                write_json(report_dir / f"{ep_id}_contacts.json", {
+                    "classes": list(CONTACT_CLASSES), "events": contact_audit.events,
+                    "contact_frames": np.count_nonzero(telemetry["robot/contact_counts"], axis=0).tolist(),
+                    "base_ground_clearance_coverage": float(clearance_valid.mean()),
+                    "min_base_ground_clearance_m": float(clearances.min()) if clearances.size else None,
+                })
+            if spin is not None:
+                report_dir = Path(req["run_dir"]) / "report" / "diagnostics"
+                phase_transitions = [
+                    {"time_s": t, "phase": SpinPhase(phase).name.lower(), "turn_deg": angle}
+                    for i, (t, phase, angle) in enumerate(zip(ts_list, spin_phases, spin_angles, strict=True))
+                    if i == 0 or spin_phases[i - 1] != phase
+                ]
+                write_json(report_dir / f"{ep_id}_motion.json", {
+                    "completed": meta.extra["spin_completed"],
+                    "final_phase": meta.extra["spin_final_phase"],
+                    "measured_turn_deg": meta.extra["spin_measured_deg"],
+                    "reverse_entry_heading_error_deg": meta.extra["reverse_entry_heading_error_deg"],
+                    "phase_transitions": phase_transitions,
+                })
             for cname, frames in cam_frames.items():
                 if frames:
                     fname = f"cam_{cname}.mp4" if cname in cam_names else f"{cname}.mp4"
@@ -896,6 +961,8 @@ def _run_isaac_rollout(req: dict[str, Any]) -> None:
     """Execute ``deeprobotics_s10.isaac_rollout`` on single RTX 4090 via Isaac Lab 2.3.2."""
     params = req.get("params", {})
     plan = S10RolloutPlan.from_params(params)
+    if plan.closed_loop_spin or plan.contact_diagnostics:
+        raise ValueError("Closed-loop courtyard spin and contact diagnostics require MuJoCo")
 
     try:
         from isaaclab.app import AppLauncher

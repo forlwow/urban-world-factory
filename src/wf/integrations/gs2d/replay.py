@@ -129,6 +129,82 @@ def _prepare_reference(
     return episodes
 
 
+def _recorded_depth_comparison(
+    recorded: np.ndarray, reference: np.ndarray, near: np.ndarray,
+) -> tuple[np.ndarray, float | None]:
+    valid = near & np.isfinite(recorded) & (recorded > 0.05) & (recorded < 50.0)
+    error = float(np.percentile(np.abs(recorded[valid] - reference[valid]), 95)) if valid.any() else None
+    return valid, error
+
+
+def _audit_recorded_front_depth(
+    episodes: list[dict[str, Any]], references: Path, output: Path,
+    ground_range_m: float, threshold_m: float,
+) -> None:
+    """Save measured depth disagreement and adjacent evidence on CPU."""
+    output.mkdir()
+    summaries = []
+    for item in episodes:
+        episode = Path(item["path"])
+        meta = _load_json(episode / "meta.json")
+        fps = float(meta["fps"])
+        intrinsics = meta["extra"]["camera_intrinsics"]["cam_front"]
+        out = output / episode.name
+        out.mkdir()
+        with h5py.File(episode / "telemetry.h5", "r") as h5:
+            if "sensors/depth_front" not in h5:
+                raise ValueError(f"{episode} has no recorded front depth")
+            frames = item["frames"]
+            rows: list[dict[str, Any]] = []
+            abnormal = set()
+            with (out / "frames.jsonl").open("w", encoding="utf-8") as log:
+                for frame in frames:
+                    with np.load(references / f"{episode.name}_cam_front_{frame}.npz") as ref:
+                        depth, ground = ref["depth"], ref["ground"]
+                    near = near_ground_mask(depth, ground, ground_range_m)
+                    valid, error = _recorded_depth_comparison(h5["sensors/depth_front"][frame], depth, near)
+                    if error is not None and error > threshold_m:
+                        abnormal.add(frame)
+                    row = {
+                        "frame": frame, "video_time_s": frame / fps,
+                        "sim_time_s": float(h5["timestamps"][frame]),
+                        "near_ground_pixels": int(near.sum()), "compared_pixels": int(valid.sum()),
+                        "p95_abs_error_m": error, "abnormal": frame in abnormal,
+                    }
+                    rows.append(row)
+                    log.write(json.dumps(row) + "\n")
+
+            selected = set(item["keyframes"]) | {
+                i for frame in abnormal for i in range(frame - 1, frame + 2) if 0 <= i < len(frames)
+            }
+            for frame in sorted(selected):
+                with np.load(references / f"{episode.name}_cam_front_{frame}.npz") as ref:
+                    depth, ground = ref["depth"], ref["ground"]
+                    rgb = ref["rgb"]
+                recorded = h5["sensors/depth_front"][frame]
+                near = near_ground_mask(depth, ground, ground_range_m)
+                valid, _ = _recorded_depth_comparison(recorded, depth, near)
+                np.savez_compressed(
+                    out / f"cam_front_{frame:05d}.npz",
+                    recorded_depth_m=recorded, replay_tls_depth_m=depth, replay_rgb=rgb,
+                    replay_tls_ground=ground, replay_tls_other=np.isfinite(depth) & ~ground,
+                    near_ground=near, valid_comparison=valid,
+                    c2w_opencv=h5["cameras/cam_front_c2w"][frame],
+                )
+            summaries.append({
+                "episode": episode.name, "frames": len(rows),
+                "abnormal_frames": sorted(abnormal), "evidence_frames": sorted(selected),
+                "max_p95_abs_error_m": max(
+                    (r["p95_abs_error_m"] for r in rows if r["p95_abs_error_m"] is not None),
+                    default=None,
+                ),
+                "camera_intrinsics": intrinsics,
+            })
+    write_json(output / "summary.json", {
+        "ground_range_m": ground_range_m, "threshold_m": threshold_m, "episodes": summaries,
+    })
+
+
 def _compare_background(
     reference: dict[str, np.ndarray],
     near: np.ndarray,
@@ -140,6 +216,7 @@ def _compare_background(
     *,
     median_depth: np.ndarray | None = None,
     detail_tolerance_m: float = 0.05,
+    soft_detail: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any], np.ndarray]:
     """Repair nearby TLS ground rays and transfer photo detail on aligned ground."""
     ref_depth = reference["depth"]
@@ -183,13 +260,35 @@ def _compare_background(
             rgb[guided] = np.rint(
                 (1 - weight) * rgb[guided] + weight * photo_rgb[guided]
             ).astype(np.uint8)
+        soft = np.zeros_like(aligned)
+        if soft_detail and median_depth is not None and tolerance_m > detail_tolerance_m:
+            # Require a locally continuous measured ground patch clear of mask boundaries.
+            stable = supported & np.isfinite(ref_depth) & (ref_depth <= 1.2)
+            padded_ground = np.pad(stable, 1, constant_values=False)
+            padded_depth = np.pad(ref_depth, 1, constant_values=np.nan)
+            h, w = near.shape
+            for dy, dx in ((0, 1), (1, 0), (1, 2), (2, 1)):
+                with np.errstate(invalid="ignore"):
+                    local_delta = np.abs(padded_depth[dy : dy + h, dx : dx + w] - ref_depth)
+                stable &= padded_ground[dy : dy + h, dx : dx + w] & (local_delta <= 0.03)
+            soft = (
+                stable & valid & (gs_alpha < 0.95)
+                & (difference > detail_tolerance_m) & (difference <= tolerance_m)
+                & np.isfinite(median_depth) & (median_depth >= ref_depth)
+            )
+            mix = 0.65 * (difference[soft] - detail_tolerance_m) / (tolerance_m - detail_tolerance_m)
+            weight = mix[:, None]
+            rgb[soft] = np.rint(
+                (1 - weight) * rgb[soft] + weight * photo_rgb[soft]
+            ).astype(np.uint8)
         source_color = photo_rgb
         photo_metrics = {
             "photo_ground_covered_pixels": int(supported.sum()),
             "photo_ground_holes_filled": int((replace & missing).sum()),
             "photo_ground_late_hits_fixed": int((replace & late).sum()),
-            "photo_ground_detail_pixels": int((aligned | guided).sum()),
+            "photo_ground_detail_pixels": int((aligned | guided | soft).sum()),
             "photo_ground_dual_depth_detail_pixels": int(guided.sum()),
+            "photo_ground_soft_detail_pixels": int(soft.sum()),
         }
     rgb[replace], depth[replace], alpha[replace] = source_color[replace], ref_depth[replace], 1.0
 
@@ -229,6 +328,13 @@ def _run_replay(payload: dict[str, Any]) -> None:
     cameras = tuple(payload.get("cameras", CAMERAS))
     four_views = cameras == ONBOARD_CAMERAS
     detail_tolerance = payload.get("ground_detail_tolerance_m")
+    visual_tls_path = payload.get("audit_tls_points")
+    visual_scan = np.asarray(np.load(visual_tls_path), dtype=np.float32) if visual_tls_path else None
+    if visual_scan is not None and (
+        visual_scan.ndim != 2 or visual_scan.shape[1] != 3 or not len(visual_scan)
+        or not np.isfinite(visual_scan).all()
+    ):
+        raise ValueError("Expected nonempty finite XYZ points in the rollout's local frame")
     scan = None
     if four_views and extra.get("raw_capture_dir"):
         scan_path = Path(extra["raw_capture_dir"]) / "tls" / "cropped_local.npy"
@@ -322,6 +428,7 @@ def _run_replay(payload: dict[str, Any]) -> None:
                                     if detail_tolerance is not None
                                     else None,
                                     detail_tolerance_m=detail_tolerance or 0.05,
+                                    soft_detail=bool(payload.get("ground_soft_detail", False)),
                                 )
                             )
                             xyz = pose[:3, 3]
@@ -399,21 +506,8 @@ def _run_replay(payload: dict[str, Any]) -> None:
                                     )
                             elif cam == "cam_front" and "sensors/depth_front" in h5:
                                 recorded = h5["sensors/depth_front"][frame]
-                                valid = (
-                                    near
-                                    & np.isfinite(recorded)
-                                    & (recorded > 0.05)
-                                    & (recorded < 50.0)
-                                )
-                                row["recorded_tls_depth_p95_abs_error_m"] = (
-                                    float(
-                                        np.percentile(
-                                            np.abs(recorded[valid] - reference["depth"][valid]), 95
-                                        )
-                                    )
-                                    if valid.any()
-                                    else None
-                                )
+                                _, error = _recorded_depth_comparison(recorded, reference["depth"], near)
+                                row["recorded_tls_depth_p95_abs_error_m"] = error
                                 if evidence:
                                     evidence["recorded_front_depth_m"] = recorded
 
@@ -422,21 +516,23 @@ def _run_replay(payload: dict[str, Any]) -> None:
                                     gs_median_depth_m=median_depths[cam][index],
                                     c2w_opencv=pose,
                                 )
-                                if scan is not None:
+                                if scan is not None or visual_scan is not None:
                                     h, w = gs_depth.shape
                                     audit_w, audit_h = max(1, w // 2), max(1, h // 2)
                                     k = intrinsics[cam]
-                                    tls_scan_depth = project_tls_depth(
-                                        scan, pose, audit_w, audit_h,
-                                        2 * math.atan(w / (2 * k["fx"])),
-                                        2 * math.atan(h / (2 * k["fy"])),
-                                    )
+                                    fov = (2 * math.atan(w / (2 * k["fx"])), 2 * math.atan(h / (2 * k["fy"])))
                                     u = ((np.arange(audit_w) + 0.5) * w / audit_w).astype(int)
                                     v = ((np.arange(audit_h) + 0.5) * h / audit_h).astype(int)
-                                    row["tls_scan_depth"] = summarize_render_depth(
-                                        tls_scan_depth, gs_depth[np.ix_(v, u)], gs_alpha[np.ix_(v, u)]
-                                    )
-                                    evidence["tls_scan_depth_m"] = tls_scan_depth
+                                    uv = np.ix_(v, u)
+                                    for key, points, limit in (
+                                        ("tls_scan_depth", scan, 15.0),
+                                        ("wide_tls_scan_depth", visual_scan, payload.get("audit_max_depth_m", 40.0)),
+                                    ):
+                                        if points is None:
+                                            continue
+                                        ref = project_tls_depth(points, pose, audit_w, audit_h, *fov, max_depth_m=limit)
+                                        row[key] = summarize_render_depth(ref, gs_depth[uv], gs_alpha[uv])
+                                        evidence[f"{key}_m"] = ref
                                 if ground_photo is not None:
                                     evidence.update(
                                         photo_ground_mask=ground_photo[1],
@@ -473,6 +569,9 @@ def _run_replay(payload: dict[str, Any]) -> None:
             "ground_range_m": payload["ground_range_m"],
             "depth_tolerance_m": payload["tolerance_m"],
             "ground_detail_tolerance_m": detail_tolerance,
+            "ground_soft_detail": bool(payload.get("ground_soft_detail", False)),
+            "audit_tls_points": visual_tls_path,
+            "audit_max_depth_m": payload.get("audit_max_depth_m") if visual_tls_path else None,
             "keyframe_png_columns": [
                 "original",
                 "static_tls_reference",
@@ -519,6 +618,17 @@ def main() -> None:
         type=float,
         help="Blend medium-opacity ground where both 2DGS depths agree with TLS within this distance",
     )
+    parser.add_argument(
+        "--ground-soft-detail", action="store_true",
+        help="Blend color in nearby, continuous TLS ground with moderately late 2DGS depth",
+    )
+    parser.add_argument(
+        "--depth-audit-only", action="store_true",
+        help="Audit all recorded front depth frames against MuJoCo replay without CUDA",
+    )
+    parser.add_argument("--depth-audit-threshold-m", type=float, default=0.02)
+    parser.add_argument("--audit-tls-points", type=Path, help="Additional NPY visual TLS in rollout coordinates")
+    parser.add_argument("--audit-max-depth-m", type=float, default=40.0)
     parser.add_argument("--output", type=Path, help="New report directory")
     parser.add_argument("--ground-range-m", type=float, default=8.0)
     parser.add_argument("--depth-tolerance-m", type=float, default=0.10)
@@ -543,6 +653,14 @@ def main() -> None:
         parser.error("Ground range and depth tolerance must be positive and finite")
     if args.gpu is not None and args.gpu < 0:
         parser.error("--gpu must be nonnegative")
+    if args.ground_soft_detail and (
+        args.ground_detail_m is None or args.ground_detail_m >= args.depth_tolerance_m
+    ):
+        parser.error("--ground-soft-detail needs a detail tolerance strictly below the replacement tolerance")
+    if not math.isfinite(args.audit_max_depth_m) or args.audit_max_depth_m <= 0.25:
+        parser.error("Visual TLS audit range must exceed 0.25 m")
+    if not math.isfinite(args.depth_audit_threshold_m) or args.depth_audit_threshold_m <= 0:
+        parser.error("Depth audit threshold must be positive and finite")
     if args.ground_detail_m is not None and (
         not args.ground_texture
         or not math.isfinite(args.ground_detail_m)
@@ -560,6 +678,15 @@ def main() -> None:
     os.environ.setdefault("MUJOCO_GL", "egl")
     with tempfile.TemporaryDirectory(prefix=".geometry_replay_", dir=output.parent) as scratch_dir:
         scratch = Path(scratch_dir)
+        if args.depth_audit_only:
+            episodes = _prepare_reference(source, scratch, times, True, ("cam_front",))
+            report = scratch / "depth_audit"
+            _audit_recorded_front_depth(
+                episodes, scratch, report, args.ground_range_m, args.depth_audit_threshold_m,
+            )
+            report.rename(output)
+            print(f"Recorded depth audit: {output}")
+            return
         photo_config = None
         if args.ground_texture:
             extra = _load_json(scene / "scene_graph.json")["extra"]
@@ -596,6 +723,9 @@ def main() -> None:
                 "tolerance_m": args.depth_tolerance_m,
                 "ground_texture": photo_config,
                 "ground_detail_tolerance_m": args.ground_detail_m,
+                "ground_soft_detail": args.ground_soft_detail,
+                "audit_tls_points": str(args.audit_tls_points.resolve(strict=True)) if args.audit_tls_points else None,
+                "audit_max_depth_m": args.audit_max_depth_m,
             },
         )
         command = GS2DCompositeDemoOp().resolve_python_executable("gs2d")

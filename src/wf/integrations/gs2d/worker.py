@@ -438,6 +438,8 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
     iterations = int(params.get("iterations", 15000))
     resolution_scale = int(params.get("resolution_scale", 2))
     collision_source = str(params.get("collision_source", "tls_hfield"))  # "tls_hfield" | "gs2d_tsdf"
+    if collision_source not in ("tls_hfield", "gs2d_tsdf"):
+        raise ValueError(f"Unknown collision source: {collision_source}")
     tls_depth_weight = float(params.get("tls_depth_weight", 0.0))
     if not math.isfinite(tls_depth_weight) or tls_depth_weight < 0:
         raise ValueError("tls_depth_weight must be a finite, nonnegative number")
@@ -496,7 +498,15 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
                 "depth_weight": tls_depth_weight,
                 "virtual_every": int(params.get("tls_virtual_every", 4)),
             }
-            if view_split is not None:
+            for key in ("tls_visual_points", "tls_onboard_views"):
+                if params.get(key):
+                    path = Path(params[key]).resolve(strict=True)
+                    if not path.is_file():
+                        raise ValueError(f"{key} must refer to a file")
+                    settings[key] = str(path)
+            if "tls_max_depth_m" in params:
+                settings["tls_max_depth_m"] = float(params["tls_max_depth_m"])
+            if view_split is not None and not params.get("tls_side_photo_depth", False):
                 settings["photo_camera_names"] = sorted(
                     set(view_split["baseline"]) - set(view_split["holdout"])
                 )
@@ -547,6 +557,7 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
     fuse_ply = model_dir / "train" / f"ours_{iterations}" / (
         "fuse_unbounded_post.ply" if params.get("mesh_unbounded") else "fuse_post.ply"
     )
+    gs2d_spec = None
     if fuse_ply.exists():
         shutil.copy2(fuse_ply, phys_dir / "collision_2dgs.ply")
         try:
@@ -559,15 +570,19 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
             geom_metrics["gs2d_mesh_vertices"] = int(len(mesh_xyz))
             geom_metrics["tls_vs_2dgs_ground"] = compute_tls_vs_cloud_elevation_metrics(tls_xyz, mesh_xyz)
             gs2d_phys_dir = phys_dir / "gs2d_hfield"
-            build_hfield_and_boxes_from_cloud(mesh_xyz, out_dir=gs2d_phys_dir)
+            gs2d_spec = build_hfield_and_boxes_from_cloud(mesh_xyz, out_dir=gs2d_phys_dir)
         except Exception as exc:
             geom_metrics["gs2d_mesh_compare_error"] = str(exc)
 
     # Select active MuJoCo terrain_spec.json (TLS baseline vs 2DGS comparison)
-    if collision_source == "gs2d_tsdf" and (phys_dir / "gs2d_hfield" / "terrain_spec.json").exists():
+    if collision_source == "gs2d_tsdf":
+        if gs2d_spec is None:
+            raise RuntimeError("Requested GS2D TSDF collision terrain was not generated")
+        active_spec = gs2d_spec
         active_spec_rel = "physics/gs2d_hfield/terrain_spec.json"
     else:
         shutil.copy2(phys_dir / "terrain_spec_tls.json", phys_dir / "terrain_spec.json")
+        active_spec = tls_spec
         active_spec_rel = "physics/terrain_spec.json"
 
     # 4. Early S10 low-altitude (0.45 m) viewpoint audit + held-out test view PSNR + ingest diagnostics
@@ -604,13 +619,13 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
     write_json(out_dir / "reconstruct_metrics.json", geom_metrics)
     write_json(diag_report_dir / "reconstruct_metrics.json", geom_metrics)
 
-    bx0, bx1, by0, by1 = tls_spec["bounds_xy"]
+    bx0, bx1, by0, by1 = active_spec["bounds_xy"]
     scene_graph = SceneGraphContract(
         scene_id=scene_id,
-        bounds_xyz_min=[bx0, by0, float(tls_spec["z_min_m"]) - 0.5],
-        bounds_xyz_max=[bx1, by1, float(tls_spec["z_max_m"]) + 4.0],
+        bounds_xyz_min=[bx0, by0, float(active_spec["z_min_m"]) - 0.5],
+        bounds_xyz_max=[bx1, by1, float(active_spec["z_max_m"]) + 4.0],
         visual_splat_relpath="visual/splat.ply",
-        collision_mesh_relpath=f"physics/{tls_spec['hfield_file']}",
+        collision_mesh_relpath=str(Path(active_spec_rel).parent / active_spec["hfield_file"]),
         terrain_preset="external_scene",
         extra={
             "collision_source": collision_source,

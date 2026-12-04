@@ -62,3 +62,43 @@ python -m wf.integrations.gs2d.replay "$baseline_run" \
 训练沿用基线的留出图、初始点云和 TLS 地形。候选回放会检查场景 ID 和米制坐标系，并复用基线的逐帧内外参。比较原始重建时使用关键帧对照图的第一栏。照片范围可用 `--view-range-m` 调整，`--extra-views` 是增量上限。
 
 换场景时，在配方中设置 `scene_id`、相机图像和标定目录 `source_dir` / `nvs_dir`、`tls_pcd_path` 和路线范围。相机位姿和点云需要处在同一米制坐标系。新场景先生成自己的模型和轨迹，再传入对应的 run。更大区域可以配置 `walkway_start_frac`、`walkway_length_m`、`gs_courtyard_radius_m` 和 `max_gs_frames`。单卡处理长路线时按重叠 ROI 分开重建和回放，纹理图集和碰撞高度场分别按局部范围生成。
+
+## 四、Keble 04 视觉 TLS 与闭环轨迹复验
+
+用已有的 20 秒 v5 轨迹检查覆盖。报告按相机、帧和区域列出原裁剪、扩大深度上限及宽范围点云的有效射线数。实拍覆盖统计使用 TLS 深度存在的抽样射线，并通过照片投影和点云遮挡检查。用 `--regions` 传入具名的归一化 `[x0,y0,x1,y1]` 矩形，可单独圈定屋顶、草边或窗脚。
+
+```bash
+source scripts/env_workspace.sh
+baseline_run="$WM_DATA_ROOT/02_runs/W03_keble04_demo_v5"
+candidate_run="$WM_DATA_ROOT/02_runs/W03_keble04_side_ab"
+tls_pcd="$WM_DATA_ROOT/01_artifacts/raw_captures/oxford_spires_keble_04_source/gt_cloud_merged.pcd"
+audit="$baseline_run/report/diagnostics"
+
+python -m wf.integrations.gs2d.coverage "$baseline_run" \
+  --visual-run "$candidate_run" --tls-pcd "$tls_pcd" --output "$audit/visual_coverage.json"
+python -m wf.integrations.gs2d.replay "$baseline_run" --depth-audit-only \
+  --time 13.26 --output "$audit/front_depth_audit"
+```
+
+确认宽范围 TLS 覆盖后，先用固定的侧向照片和留出集测试扩展后的视觉深度。将 `--margin-m` 和 `--max-depth-m` 设为覆盖检查选出的值。以下命令采用覆盖检查的默认值。
+
+```bash
+python -m wf.integrations.gs2d.tls_ab "$candidate_run" --gpu 1 \
+  --wide-tls-pcd "$tls_pcd" --margin-m 30 --max-depth-m 40 \
+  --run-id W03_keble04_wide_tls
+
+wide_run="$WM_DATA_ROOT/02_runs/W03_keble04_wide_tls"
+python -m wf.integrations.gs2d.replay "$baseline_run" --gpu 1 --four-views --video \
+  --visual-run "$wide_run" --audit-tls-points "$wide_run/inputs/visual_tls_points.npy" \
+  --audit-max-depth-m 40 --ground-texture --ground-detail-m 0.05 --ground-soft-detail \
+  --time 1.5 --time 4.68 --time 7.98 --time 11.52 --time 16.98
+```
+
+用同一份点云和相同时刻回放基准模型，可比较两份报告里的 `wide_tls_scan_depth`。关闭和开启 `--ground-soft-detail` 各回放一次，用第三栏评估近地颜色融合。重建实验可用新 run ID 单独附加 `--include-side-photo-depth` 或 `--onboard-run "$baseline_run"`，后者从采样中排除审计时刻附近的机位。带 `--prepare-only` 可先生成并验证配方。
+
+```bash
+wf run recipes/w3_oxford_keble_demo.yaml --gpu 1 \
+  --run-id W03_keble04_demo_closed_loop --resume
+```
+
+闭环轨迹按实际航向进入倒退。检查该 run 的 QA 与 `report/diagnostics/ep_00000_contacts.json`，核对轮地、机身及障碍物接触。动作完成度与阶段切换记录在同目录的 `ep_00000_motion.json`。
