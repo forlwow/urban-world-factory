@@ -29,6 +29,7 @@ from wf.core.artifacts import (
 )
 from wf.core.storage import DataRootManager, write_json
 from wf.integrations.gs2d.ground import load_ground_height
+from wf.integrations.gs2d.rgb_supervision import rgb_edge_fraction
 from wf.native.oxford_spires_ingest import build_hfield_and_boxes_from_cloud
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -443,6 +444,7 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
     tls_depth_weight = float(params.get("tls_depth_weight", 0.0))
     if not math.isfinite(tls_depth_weight) or tls_depth_weight < 0:
         raise ValueError("tls_depth_weight must be a finite, nonnegative number")
+    rgb_mask_fraction = rgb_edge_fraction(params.get("rgb_edge_mask_fraction", 0.0))
     src_tls = raw_dir / "tls"
     split_path = raw_dir / "colmap" / "view_split.json"
     view_split = json.loads(split_path.read_text(encoding="utf-8")) if split_path.is_file() else None
@@ -489,6 +491,11 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
             train_cmd.extend(["--opacity_reset_interval", str(int(params["opacity_reset_interval"]))])
         train_env = os.environ.copy()
         train_env.pop("WF_GS2D_TLS_SUPERVISION", None)
+        train_env.pop("WF_GS2D_RGB_EDGE_MASK_FRACTION", None)
+        if rgb_mask_fraction:
+            if "WF_GS2D_RGB_EDGE_MASK_FRACTION" not in (gs2d_repo / "train.py").read_text(encoding="utf-8"):
+                raise RuntimeError("RGB edge mask hook missing. Run: python scripts/setup_third_party.py gs2d")
+            train_env["WF_GS2D_RGB_EDGE_MASK_FRACTION"] = str(rgb_mask_fraction)
         if tls_depth_weight:
             if "WF_GS2D_TLS_SUPERVISION" not in (gs2d_repo / "train.py").read_text(encoding="utf-8"):
                 raise RuntimeError("TLS training hook missing. Run: python scripts/setup_third_party.py gs2d")
@@ -557,6 +564,7 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
     geom_metrics: dict[str, Any] = {
         "collision_source_active": collision_source,
         "tls_depth_weight": tls_depth_weight,
+        "rgb_edge_mask_fraction": rgb_mask_fraction,
     }
     fuse_ply = model_dir / "train" / f"ours_{iterations}" / (
         "fuse_unbounded_post.ply" if params.get("mesh_unbounded") else "fuse_post.ply"

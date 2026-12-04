@@ -21,6 +21,7 @@ from wf.integrations.gs2d.replay import (
     ONBOARD_HOLDOUT_TIMES_S,
     _matched_visual_scene,
 )
+from wf.integrations.gs2d.rgb_supervision import rgb_edge_fraction
 from wf.integrations.gs2d.tls_depth import load_tls_points
 from wf.integrations.gs2d.view_ab import run_artifact
 from wf.native.oxford_spires_ingest import read_pcd_xyz
@@ -121,11 +122,14 @@ def run_ab(
     onboard_run: Path | None, prepare_only: bool = False, max_depth_m: float = 15.0,
     side_photo_depth: bool = False, far_weight: float = 0.05, far_loss: str = "metric",
     filter_far_occlusion: bool = False, shuffle_route_views: bool = False,
+    rgb_edge_mask_fraction: float | None = None,
 ) -> Path:
     if not math.isfinite(max_depth_m) or max_depth_m <= 0.25:
         raise ValueError("TLS depth limit must exceed 0.25 m")
     if not math.isfinite(far_weight) or far_weight < 0 or far_loss not in ("metric", "relative"):
         raise ValueError("Expected nonnegative finite TLS far weight and metric or relative far loss")
+    if rgb_edge_mask_fraction is not None:
+        rgb_edge_mask_fraction = rgb_edge_fraction(rgb_edge_mask_fraction)
     recipe = Recipe.from_yaml(candidate / "recipe_snapshot.yaml")
     [ingest, recon] = [step for step in recipe.steps if step.enabled]
     if (
@@ -159,6 +163,9 @@ def run_ab(
         "side_photo_depth": side_photo_depth, **settings,
     }
     recon.params.update(settings, tls_max_depth_m=max_depth_m)
+    if rgb_edge_mask_fraction is not None:
+        provenance["rgb_edge_mask_fraction"] = rgb_edge_mask_fraction
+        recon.params["rgb_edge_mask_fraction"] = rgb_edge_mask_fraction
     if side_photo_depth:
         recon.params["tls_side_photo_depth"] = True
     if pcd is not None:
@@ -239,6 +246,10 @@ def main() -> None:
     parser.add_argument("--far-loss", choices=("metric", "relative"), default="metric")
     parser.add_argument("--far-occlusion-filter", action="store_true")
     parser.add_argument("--shuffle-route-views", action="store_true")
+    parser.add_argument(
+        "--rgb-edge-mask-fraction", type=rgb_edge_fraction,
+        help="Exclude this fraction of image width per side from training L1 and SSIM",
+    )
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
     candidate = args.candidate.resolve()
@@ -254,6 +265,7 @@ def main() -> None:
             and args.onboard_run is None
             and not args.include_side_photo_depth
             and args.max_depth_m == 15.0
+            and args.rgb_edge_mask_fraction is None
         )
     ):
         parser.error("Supply a distinct run ID, a valid GPU and margin, and at least one ablation option")
@@ -267,6 +279,7 @@ def main() -> None:
         side_photo_depth=args.include_side_photo_depth,
         far_weight=args.far_weight, far_loss=args.far_loss,
         filter_far_occlusion=args.far_occlusion_filter, shuffle_route_views=args.shuffle_route_views,
+        rgb_edge_mask_fraction=args.rgb_edge_mask_fraction,
     )
     print(f"Visual TLS experiment: {path}")
 

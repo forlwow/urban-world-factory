@@ -9,11 +9,60 @@ import h5py
 import numpy as np
 import pytest
 
+from wf.core.artifacts import compute_short_hash
 from wf.integrations.gs2d import ground_texture, replay, yaw_audit
 from wf.integrations.gs2d.ground import GroundSurface
 from wf.integrations.gs2d.ground_texture import GroundTexture, build_ground_texture
 from wf.integrations.gs2d.replay import _compare_background
+from wf.integrations.gs2d.rgb_supervision import rgb_edge_fraction, rgb_loss_region
+from wf.integrations.gs2d.tls_ab import run_ab
 from wf.native.oxford_spires_ingest import CameraModel, FrameRecord
+
+
+def test_rgb_edge_mask_excludes_both_sides_from_photometric_inputs() -> None:
+    target = np.zeros((3, 12, 100))
+    render = target.copy()
+    render[..., :10] = 1
+    render[..., -10:] = 1
+    rgb, reference = rgb_loss_region(render, target, rgb_edge_fraction("0.1"))
+    assert rgb.shape == (3, 12, 80)
+    np.testing.assert_array_equal(rgb, reference)
+    assert render.sum() == 3 * 12 * 20
+    full, full_ref = rgb_loss_region(render, target, rgb_edge_fraction(0))
+    assert full is render and full_ref is target
+    for invalid in (-0.1, 0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="per side"):
+            rgb_edge_fraction(invalid)
+
+
+def test_rgb_edge_ab_records_setting_and_rejects_changed_resume(tmp_path: Path) -> None:
+    candidate = tmp_path / "02_runs" / "side"
+    candidate.mkdir(parents=True)
+    raw = tmp_path / "capture"
+    (raw / "colmap").mkdir(parents=True)
+    (raw / "colmap/view_split.json").write_text('{"extra_images": ["extra"], "holdout": ["held"]}')
+    ingest = {"id": "ingest", "op": "native.ingest.oxford_spires", "params": {}}
+    recon = {"id": "recon", "op": "gs2d.reconstruct", "inputs_from": ["ingest"],
+             "params": {"tls_depth_weight": 0.1, "collision_source": "tls_hfield"}}
+    (candidate / "recipe_snapshot.yaml").write_text(json.dumps({
+        "name": "side", "steps": [ingest, recon],
+    }))
+    (candidate / "manifest.json").write_text(json.dumps({"steps": {
+        "ingest": {
+            "op": ingest["op"], "status": "DONE", "outputs": {"raw_capture": str(raw)},
+            "config_hash": compute_short_hash({"op": ingest["op"], "params": {}, "inputs": {}}),
+        },
+    }}))
+    options = {"pcd": None, "margin_m": 15, "onboard_run": None, "prepare_only": True}
+    out = run_ab(candidate, "masked", 0, **options, rgb_edge_mask_fraction=0.1)
+    baseline = run_ab(candidate, "full_rgb", 0, **options, rgb_edge_mask_fraction=0)
+    for report, fraction in ((out, 0.1), (baseline, 0)):
+        recipe = json.loads((report / "visual_tls_recipe.json").read_text())
+        assert recipe["steps"][1]["params"]["rgb_edge_mask_fraction"] == fraction
+        inputs = json.loads((report / "inputs/visual_tls_experiment.json").read_text())
+        assert inputs["rgb_edge_mask_fraction"] == fraction
+    with pytest.raises(ValueError, match="new run ID"):
+        run_ab(candidate, "masked", 0, **options, rgb_edge_mask_fraction=0.2)
 
 
 def test_local_texture_uses_coarse_photo_mask_and_changes_only_color() -> None:

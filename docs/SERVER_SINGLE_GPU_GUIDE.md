@@ -147,3 +147,22 @@ done
 ```
 
 默认四向关键帧与录制机位的训练留出相同。比较 `wide_tls_scan_depth.depth_ranges` 的有效射线、P95 和提前超过 10 cm 的比例，尤其是转身段。基准和候选共用一份 TLS 投影。需要完整四宫格视频时加 `--video`。每个新 run 可独立设置 `--far-loss relative`、`--far-occlusion-filter` 或 `--shuffle-route-views`。物理参考与录制深度的差异可用 `replay "$closed" --depth-audit-only --time 15.18` 单独复查。
+
+## 六、Keble 左右图像边缘模糊对照
+
+`--rgb-edge-mask-fraction 0.10` 在 RGB 训练损失中从左右各排除 10% 宽度。L1 和 SSIM 使用中央 80%，TLS 深度监督和几何损失仍按原有配置计算。两条训练共用照片划分、相机内参和 TLS 配置，渲染和留出评估使用完整画幅。边缘近物也会减少 RGB 监督，优先检查墙脚和侧向可见性。
+
+更新代码后先应用 2DGS 训练补丁，再训练一组全画幅控制和一组边缘屏蔽候选。
+
+```bash
+source scripts/env_workspace.sh
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+python scripts/setup_third_party.py gs2d
+side="$WM_DATA_ROOT/02_runs/W03_keble04_side_ab"
+for mask in 0.00 0.10; do
+  python -m wf.integrations.gs2d.tls_ab "$side" --gpu 1 \
+    --rgb-edge-mask-fraction "$mask" --run-id "W03_keble04_rgb_edge_${mask/./}"
+done
+```
+
+训练结果在 `$WM_DATA_ROOT/02_runs/W03_keble04_rgb_edge_000` 和 `$WM_DATA_ROOT/02_runs/W03_keble04_rgb_edge_010`。用两次训练作为 `yaw_audit --visual-run` 输入，在闭环的同一相机位姿和相同 TLS 投影上复查远处轮廓和边缘近物。
