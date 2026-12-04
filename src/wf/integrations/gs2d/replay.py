@@ -346,6 +346,11 @@ def _run_replay(payload: dict[str, Any]) -> None:
     depth_bias = float(payload["source"]["params"].get("depth_bias_m", 0.25))
     photo_config = payload.get("ground_texture")
     texture = GroundTexture.load(Path(photo_config["path"])) if photo_config else None
+    local_texture = (
+        GroundTexture.load(Path(photo_config["local_path"]))
+        if photo_config and photo_config.get("local_path")
+        else None
+    )
     cameras = tuple(payload.get("cameras", CAMERAS))
     four_views = cameras == ONBOARD_CAMERAS
     detail_tolerance = payload.get("ground_detail_tolerance_m")
@@ -438,6 +443,14 @@ def _run_replay(payload: dict[str, Any]) -> None:
                                 if texture is not None
                                 else None
                             )
+                            refined_pixels = None
+                            if local_texture is not None and ground_photo is not None:
+                                refined = local_texture.project(
+                                    reference["depth"], near, pose, intrinsics[cam],
+                                    blend_over=ground_photo,
+                                )
+                                refined_pixels = int(np.any(refined[0] != ground_photo[0], axis=-1).sum())
+                                ground_photo = refined
                             repaired, fixed_depth, fixed_alpha, counts, repair_mask = (
                                 _compare_background(
                                     reference,
@@ -455,6 +468,8 @@ def _run_replay(payload: dict[str, Any]) -> None:
                                     photo_weight=float(payload.get("ground_photo_weight", 0.65)),
                                 )
                             )
+                            if refined_pixels is not None:
+                                counts["local_photo_color_changed_pixels"] = refined_pixels
                             xyz = pose[:3, 3]
                             ground_z = height_at(float(xyz[0]), float(xyz[1]))
                             row = {
@@ -617,7 +632,12 @@ def _run_replay(payload: dict[str, Any]) -> None:
 
 
 
-def _prepare_ground_texture(scene: Path, visual_scene: Path, scratch: Path) -> dict[str, Any]:
+def _prepare_ground_texture(
+    scene: Path, visual_scene: Path, scratch: Path, *,
+    episodes: list[dict[str, Any]] | None = None,
+    local_texel_m: float | None = None,
+    local_padding_m: float = 3.0,
+) -> dict[str, Any]:
     extra = _load_json(scene / "scene_graph.json")["extra"]
     capture = _ground_texture_capture_dir(scene, visual_scene)
     spec_path = scene / extra["terrain_spec_relpath"]
@@ -627,7 +647,31 @@ def _prepare_ground_texture(scene: Path, visual_scene: Path, scratch: Path) -> d
     texture.save(path)
     stats["raw_capture_dir"] = str(capture)
     print(f"Ground photo coverage: {stats['atlas_covered_fraction']:.1%} of atlas", flush=True)
-    return {"path": str(path), "stats": stats}
+    result = {"path": str(path), "stats": stats}
+    if local_texel_m is not None:
+        if not episodes:
+            raise ValueError("Local ground texture requires recorded front camera poses")
+        xy = []
+        for episode in episodes:
+            with h5py.File(Path(episode["path"]) / "telemetry.h5", "r") as h5:
+                xy.append(h5["cameras/cam_front_c2w"][episode["frames"], :2, 3])
+        centers = np.concatenate(xy)
+        if not len(centers) or not np.isfinite(centers).all():
+            raise ValueError("Local ground texture requires finite front camera centers")
+        lo, hi = centers.min(axis=0) - local_padding_m, centers.max(axis=0) + local_padding_m
+        x0, x1, y0, y1 = surface.bounds_xy
+        bounds = (max(x0, float(lo[0])), min(x1, float(hi[0])),
+                  max(y0, float(lo[1])), min(y1, float(hi[1])))
+        fine, fine_stats = build_ground_texture(capture, surface, local_texel_m, bounds_xy=bounds)
+        local_path = scratch / "local_ground_texture.npz"
+        fine.save(local_path)
+        result["local_path"] = str(local_path)
+        stats["local_atlas"] = {
+            **fine_stats, "bounds_xy_m": bounds, "requested_texel_m": local_texel_m,
+            "route_padding_m": local_padding_m,
+        }
+        print(f"Local ground photo coverage: {fine_stats['atlas_covered_fraction']:.1%}", flush=True)
+    return result
 
 
 def publish_sync_demos(report: Path, demos_dir: Path) -> dict[str, Any]:
@@ -710,6 +754,12 @@ def main() -> None:
         help="Blend color in nearby, continuous TLS ground with moderately late 2DGS depth",
     )
     parser.add_argument(
+        "--ground-local-texel-m", type=float,
+        help="Bake a finer ground color overlay along the rendered part of the rollout",
+    )
+    parser.add_argument("--ground-local-padding-m", type=float, default=3.0,
+                        help="Padding around rendered front camera centers in the local atlas")
+    parser.add_argument(
         "--depth-audit-only", action="store_true",
         help="Audit all recorded front depth frames against MuJoCo replay without CUDA",
     )
@@ -757,6 +807,13 @@ def main() -> None:
         args.ground_detail_m is None or args.ground_detail_m >= args.depth_tolerance_m
     ):
         parser.error("--ground-soft-detail needs a detail tolerance strictly below the replacement tolerance")
+    if args.ground_local_texel_m is not None and (
+        not args.ground_texture or args.depth_audit_only
+        or not all(math.isfinite(n) and n > 0 for n in (
+            args.ground_local_texel_m, args.ground_local_padding_m,
+        ))
+    ):
+        parser.error("The local atlas needs --ground-texture and positive finite texel size and padding")
     if not math.isfinite(args.audit_max_depth_m) or args.audit_max_depth_m <= 0.25:
         parser.error("Visual TLS audit range must exceed 0.25 m")
     if not math.isfinite(args.depth_audit_threshold_m) or args.depth_audit_threshold_m <= 0:
@@ -787,9 +844,16 @@ def main() -> None:
             report.rename(output)
             print(f"Recorded depth audit: {output}")
             return
-        photo_config = _prepare_ground_texture(scene, visual_scene, scratch) if args.ground_texture else None
         cameras = ONBOARD_CAMERAS if args.four_views else CAMERAS
         episodes = _prepare_reference(source, scratch, times, args.video, cameras)
+        photo_config = (
+            _prepare_ground_texture(
+                scene, visual_scene, scratch, episodes=episodes,
+                local_texel_m=args.ground_local_texel_m, local_padding_m=args.ground_local_padding_m,
+            )
+            if args.ground_texture
+            else None
+        )
         payload = scratch / "replay.json"
         write_json(
             payload,

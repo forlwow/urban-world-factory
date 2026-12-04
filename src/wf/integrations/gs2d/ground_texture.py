@@ -52,8 +52,10 @@ class GroundTexture:
         ground_hit: np.ndarray,
         c2w: np.ndarray,
         intrinsics: dict[str, float],
+        *,
+        blend_over: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Read the world texture where these camera rays hit the heightfield."""
+        """Sample ground color, optionally refining only an existing photo mask."""
         y, x = np.nonzero(ground_hit)
         z = depth_m[y, x]
         # MuJoCo samples a pixel at the center of its area.
@@ -70,11 +72,23 @@ class GroundTexture:
 
         # A partially covered interpolation cell can mix in unobserved texels.
         good = _bilinear(self.covered, u, v) >= 0.999
-        sample = _bilinear(self.rgb, u[good], v[good])
+        if blend_over is not None:
+            good &= blend_over[1][y, x]
+        y, x, u, v = (a[good] for a in (y, x, u, v))
+        sample = _bilinear(self.rgb, u, v)
+        if blend_over is not None:
+            base_rgb, covered = blend_over
+            color = base_rgb.copy()
+            # Feather the outer edge of the local atlas in world units.
+            dx = np.minimum(u, w - 1 - u) * (x1 - x0) / (w - 1)
+            dy = np.minimum(v, h - 1 - v) * (y1 - y0) / (h - 1)
+            amount = np.minimum(np.minimum(dx, dy) / 0.15, 1.0)[:, None]
+            color[y, x] = np.rint((1 - amount) * base_rgb[y, x] + amount * sample).astype(np.uint8)
+            return color, covered
         color = np.zeros((*ground_hit.shape, 3), dtype=np.uint8)
         covered = np.zeros_like(ground_hit)
-        color[y[good], x[good]] = np.rint(sample).astype(np.uint8)
-        covered[y[good], x[good]] = True
+        color[y, x] = np.rint(sample).astype(np.uint8)
+        covered[y, x] = True
         return color, covered
 
 
@@ -98,13 +112,31 @@ def _visibility_bins(u: np.ndarray, v: np.ndarray) -> tuple[np.ndarray, np.ndarr
 
 
 def build_ground_texture(
-    raw_capture: Path, surface: GroundSurface, texel_size_m: float = 0.02
+    raw_capture: Path,
+    surface: GroundSurface,
+    texel_size_m: float = 0.02,
+    *,
+    bounds_xy: tuple[float, float, float, float] | None = None,
 ) -> tuple[GroundTexture, dict[str, int | float]]:
     """Choose a well-resolved, TLS-visible photograph for each ground texel."""
     from PIL import Image
 
     if not math.isfinite(texel_size_m) or texel_size_m <= 0:
         raise ValueError("Ground texture texels need a positive finite size")
+    sx0, sx1, sy0, sy1 = surface.bounds_xy
+    x0, x1, y0, y1 = bounds_xy if bounds_xy is not None else surface.bounds_xy
+    if not (sx0 <= x0 < x1 <= sx1 and sy0 <= y0 < y1 <= sy1):
+        raise ValueError("Local texture bounds must overlap and fit within the ground surface")
+    width = math.ceil((x1 - x0) / texel_size_m) + 1
+    height = math.ceil((y1 - y0) / texel_size_m) + 1
+    if width * height > _MAX_ATLAS_TEXELS:
+        if bounds_xy is not None:
+            raise ValueError(
+                f"Local atlas needs {width * height:,} texels; shorten the audit section "
+                "or use a smaller padding or a larger --ground-local-texel-m"
+            )
+        scale = math.sqrt(width * height / _MAX_ATLAS_TEXELS)
+        width, height = max(2, int(width / scale)), max(2, int(height / scale))
     calibrated = _load_colmap_text(raw_capture / "colmap" / "sparse" / "0")
     if calibrated is None:
         raise FileNotFoundError(f"Missing calibrated COLMAP text cameras in {raw_capture}")
@@ -122,12 +154,6 @@ def build_ground_texture(
     ]
     cloud = load_tls_points(raw_capture / "tls" / "cropped_local.npy")
 
-    x0, x1, y0, y1 = surface.bounds_xy
-    width = math.ceil((x1 - x0) / texel_size_m) + 1
-    height = math.ceil((y1 - y0) / texel_size_m) + 1
-    if width * height > _MAX_ATLAS_TEXELS:
-        scale = math.sqrt(width * height / _MAX_ATLAS_TEXELS)
-        width, height = max(2, int(width / scale)), max(2, int(height / scale))
     xx, yy = np.meshgrid(np.linspace(x0, x1, width), np.linspace(y0, y1, height))
     xy = np.stack((xx, yy), axis=-1).reshape(-1, 2)
     world = np.column_stack((xy, surface.height_at(xy))).astype(np.float32)
@@ -180,7 +206,7 @@ def build_ground_texture(
     covered = best_score.reshape(height, width) > 0
     if not covered.any():
         raise RuntimeError(f"No TLS ground texels were visible in the training photos of {raw_capture}")
-    texture = GroundTexture(colors.reshape(height, width, 3), covered, surface.bounds_xy)
+    texture = GroundTexture(colors.reshape(height, width, 3), covered, (x0, x1, y0, y1))
     return texture, {
         "training_photos": len(training),
         "photos_with_texture_samples": used_photos,
