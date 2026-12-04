@@ -92,3 +92,5 @@ steps:
     inputs_from: [recon_gs2d, sim_s10]
     params:
       depth_bias_m: 0.25
+      ground_texture: true
+      ground_photo_weight: 1.0

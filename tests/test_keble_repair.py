@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from contextlib import contextmanager
 from pathlib import Path
 
 import h5py
@@ -17,6 +18,7 @@ from wf.integrations.gs2d.replay import (
     ONBOARD_CAMERAS,
     _audit_recorded_front_depth,
     _compare_background,
+    render_sync_photo_demos,
 )
 from wf.native.oxford_spires_ingest import CameraModel, FrameRecord
 from wf.native.physics_rules import verify_episode_physics
@@ -190,7 +192,9 @@ def test_project_tls_depth_rejects_wall_see_through_leaks_and_preserves_open_far
         (rays[bg_mask] * 25.0).reshape(-1, 3),
     ]).astype(np.float32)
 
-    depth = project_tls_depth(pts, np.eye(4), w, h, fov, fov, max_depth_m=40.0)
+    audit = project_tls_depth(pts, np.eye(4), w, h, fov, fov, max_depth_m=40.0)
+    assert np.all(audit[10, 10:13] == 25)
+    depth = project_tls_depth(pts, np.eye(4), w, h, fov, fov, max_depth_m=40.0, filter_occluded=True)
     assert np.isfinite(depth[10, 6]) and depth[10, 6] == pytest.approx(3.0)
     # Interior 25 m wall bleeding through the 3-px crack inside the 3 m wall must be rejected.
     assert np.isnan(depth[10, 10:13]).all()
@@ -201,7 +205,7 @@ def test_project_tls_depth_rejects_wall_see_through_leaks_and_preserves_open_far
 
 def test_tls_depth_loss_bounds_far_outliers_if_torch_installed() -> None:
     torch = pytest.importorskip("torch")
-    from wf.integrations.gs2d.tls_depth import tls_depth_loss
+    from wf.integrations.gs2d.tls_depth import split_depth_loss, tls_depth_loss
 
     pixels = torch.tensor([0])
     near_loss = tls_depth_loss(
@@ -212,9 +216,153 @@ def test_tls_depth_loss_bounds_far_outliers_if_torch_installed() -> None:
     far_outlier = tls_depth_loss(
         {"surf_depth": torch.tensor([3.0]), "rend_alpha": torch.tensor([1.0])},
         pixels,
-        torch.tensor([30.0]),
+        torch.tensor([30.0]), relative=True,
     )
     assert float(near_loss) == pytest.approx(0.65, abs=1e-4)
     assert float(far_outlier) < 3.0  # bounded relative loss instead of ~40 m linear blow-up
 
+    for relative in (False, True):
+        depth = torch.tensor([1.0, 3.0, 29.95], requires_grad=True)
+        render = {"surf_depth": depth, "rend_alpha": torch.ones_like(depth)}
+        samples = {
+            "near": (pixels, torch.tensor([1.5])),
+            "far": (torch.tensor([1, 2]), torch.tensor([30.0, 30.0])),
+        }
+        loss = split_depth_loss(render, samples, 1 / 3, relative)
+        loss.backward()
+        assert depth.grad[0].item() == pytest.approx(-1.5)
+        if not relative:
+            assert depth.grad[2].item() == pytest.approx(-0.5 / 6, abs=1e-5)
 
+
+def test_wide_points_do_not_change_near_targets_and_audit_ranges() -> None:
+    from wf.integrations.gs2d.tls_depth import summarize_depth_ranges, supervision_depth_maps
+
+    w, h = 32, 24
+    u, v = np.meshgrid(np.arange(w), np.arange(h))
+    fov = math.pi / 2
+    rays = np.stack(((u + 0.5 - w / 2) / (w / 2), (v + 0.5 - h / 2) / (h / 2), np.ones_like(u)), -1)
+    baseline = (rays[:, :10] * 5).reshape(-1, 3).astype(np.float32)
+    wide = np.concatenate((baseline, (rays * 25).reshape(-1, 3), (rays[:, :10] * 3).reshape(-1, 3))).astype(np.float32)
+    view = (np.eye(4), w, h, fov, fov)
+    original, _ = supervision_depth_maps(baseline, baseline, *view, max_depth_m=15)
+    for enabled in (True, False):
+        near, far = supervision_depth_maps(
+            baseline, wide, *view, max_depth_m=40, filter_far_occlusion=enabled,
+        )
+        np.testing.assert_array_equal(near, original)
+        assert np.isnan(far[8, 5])
+        assert far[8, 25] == 25
+        counts = summarize_depth_ranges(far, far - 0.5, np.ones_like(far))
+        assert counts["15-25m"]["tls_rays"] == 0
+        assert counts["25-40m"]["early_2dgs_rays_gt_0p10m"] == np.isfinite(far).sum()
+
+
+def test_sync_export_repairs_both_cameras_before_robot_compositing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wf.integrations.gs2d.replay as replay
+
+    imageio = pytest.importorskip("imageio.v2")
+    episode = _episode(tmp_path, 1)
+    (episode / "videos").mkdir()
+    (episode / "videos/third_person_fg.mp4").touch()
+    meta = json.loads((episode / "meta.json").read_text())
+    meta["extra"]["camera_intrinsics"]["third_person"] = meta["extra"]["camera_intrinsics"]["cam_front"]
+    (episode / "meta.json").write_text(json.dumps(meta))
+    shape = (30, 40)
+    ground_depth = np.full(shape, 0.633, np.float32)
+    fg_depth = np.full(shape, 50, np.float32)
+    fg_depth[14, 22] = 1.4  # visible before filling the hole, behind ground afterwards
+    fg_depth[15, 23] = 0.47  # true visible robot pixel
+    with h5py.File(episode / "telemetry.h5", "a") as h:
+        h["cameras/third_person_c2w"] = np.eye(4)[None]
+        h["sensors/fg_depth_third_person"] = fg_depth[None]
+        del h["sensors/depth_front"]
+        h["sensors/depth_front"] = ground_depth[None]
+
+    scene = tmp_path / "scene"
+    scene.mkdir()
+    extra = {"terrain_spec_relpath": "terrain.json", "gs2d_model_relpath": "splat", "gs2d_iteration": 30000}
+    (scene / "scene_graph.json").write_text(json.dumps({"extra": extra}))
+    (scene / "terrain.json").write_text("{}")
+
+    rgb = np.full((*shape, 3), 20, np.uint8)
+    photo_rgb = np.full_like(rgb, 120)
+    original_depth = np.full(shape, 0.684, np.float32)
+    alpha = np.ones(shape, np.float32)
+    original_depth[14, 22], alpha[14, 22] = 14.25, 0.129
+    original_depth[13, 21] = 0.49  # distinct early opaque overlap
+    covered = np.ones(shape, bool)
+    covered[7, 8] = False
+    ref_mask = np.ones(shape, bool)
+    ref_mask[:, :4] = False
+    for camera in replay.CAMERAS:
+        np.savez(
+            tmp_path / f"ep_00000_{camera}_0.npz", rgb=rgb, depth=ground_depth, ground=ref_mask,
+        )
+
+    class Foreground:
+        def get_data(self, frame: int) -> np.ndarray:
+            return np.full_like(rgb, 240)
+
+        def close(self) -> None:
+            pass
+
+    output_frames = []
+
+    @contextmanager
+    def writer(path: str, **kwargs):
+        class Writer:
+            def append_data(self, frame):
+                output_frames.append(frame.copy())
+        yield Writer()
+        Path(path).write_bytes(b"complete video")
+
+    def prepare_reference(source, directory, times, video):
+        assert video
+        for file in tmp_path.glob("ep_00000_*.npz"):
+            (directory / file.name).write_bytes(file.read_bytes())
+        return [{"path": str(episode), "keyframes": [], "frames": [0]}]
+
+    monkeypatch.setattr(imageio, "get_reader", lambda _: Foreground())
+    monkeypatch.setattr(imageio, "get_writer", writer)
+    monkeypatch.setattr(replay, "load_ground_height", lambda *_: lambda *_: 0.0)
+    monkeypatch.setattr(replay, "_prepare_reference", prepare_reference)
+    monkeypatch.setattr(replay, "_prepare_ground_texture", lambda *_: {"path": "atlas", "stats": {"covered": 1}})
+    monkeypatch.setattr(replay.GroundTexture, "load", lambda *_: type("Atlas", (), {
+        "project": lambda *_: (photo_rgb, covered),
+    })())
+    monkeypatch.setattr(replay, "_render_gs2d_views", lambda *_: ([rgb], [original_depth], [alpha]))
+    demo = {
+        "run_id": "test",
+        "inputs": {"scene_asset": str(scene), "rollout_episode": str(tmp_path)},
+        "params": {"ground_texture": True},
+    }
+    manifest = render_sync_photo_demos(demo, tmp_path / "demos")
+    assert Path(manifest["videos"][0]).name == "ep_00000_gs2d_sync_demo.mp4"
+    assert Path(manifest["videos"][0]).read_bytes() == b"complete video"
+    third, front = np.split(output_frames[0], 2, axis=1)
+    for rendered in (third, front):
+        assert (rendered[14, 22] == 120).all()
+        assert (rendered[16, 24] == 120).all()
+        assert (rendered[13, 21] == 20).all()
+        assert (rendered[7, 8] == 20).all()
+        assert (rendered[20, 2] == 20).all()
+    assert (third[15, 23] == 240).all()
+    assert (front[15, 23] == 120).all()
+
+
+def test_onboard_depth_training_leaves_out_the_turn_audit_poses(tmp_path: Path) -> None:
+    from wf.integrations.gs2d.replay import ONBOARD_HOLDOUT_TIMES_S
+    from wf.integrations.gs2d.tls_ab import _onboard_views
+
+    episode = _episode(tmp_path, 260)
+    meta = json.loads((episode / "meta.json").read_text())
+    meta["scene_id"] = "keble"
+    (episode / "meta.json").write_text(json.dumps(meta))
+    views = _onboard_views(tmp_path, "keble")
+    assert {v["camera"] for v in views} == set(ONBOARD_CAMERAS)
+    held_out = [round(t * meta["fps"]) for t in ONBOARD_HOLDOUT_TIMES_S]
+    assert all(abs(view["frame"] - held) > 2 for held in held_out for view in views)
+    assert any(80 < view["frame"] < 150 for view in views)

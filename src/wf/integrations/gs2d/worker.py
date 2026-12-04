@@ -504,8 +504,12 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
                     if not path.is_file():
                         raise ValueError(f"{key} must refer to a file")
                     settings[key] = str(path)
-            if "tls_max_depth_m" in params:
-                settings["tls_max_depth_m"] = float(params["tls_max_depth_m"])
+            for key in (
+                "tls_max_depth_m", "tls_far_weight", "tls_far_loss",
+                "tls_far_occlusion_filter", "tls_shuffle_route_views",
+            ):
+                if key in params:
+                    settings[key] = params[key]
             if view_split is not None and not params.get("tls_side_photo_depth", False):
                 settings["photo_camera_names"] = sorted(
                     set(view_split["baseline"]) - set(view_split["holdout"])
@@ -689,48 +693,56 @@ def _run_gs2d_composite_demo(req: dict[str, Any]) -> None:
     )
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    exported_videos: list[str] = []
-    for ep_dir in sorted(p for p in ep_bundle_dir.iterdir() if p.is_dir() and (p / "telemetry.h5").exists()):
-        meta = json.loads((ep_dir / "meta.json").read_text(encoding="utf-8"))
-        fps = float(meta.get("fps", 10.0))
-        intr_all = meta.get("extra", {}).get("camera_intrinsics", {})
+    if req.get("params", {}).get("ground_texture"):
+        from wf.integrations.gs2d.replay import render_sync_photo_demos
 
-        with h5py.File(ep_dir / "telemetry.h5", "r") as fh:
-            tp_c2w = fh["cameras/third_person_c2w"][:]
-            front_c2w = fh["cameras/cam_front_c2w"][:]
-            fg_depth_tp = fh["sensors/fg_depth_third_person"][:]
+        manifest = render_sync_photo_demos(req, demos_dir)
+        exported_videos = manifest["videos"]
+    else:
+        exported_videos: list[str] = []
+        for ep_dir in sorted(p for p in ep_bundle_dir.iterdir() if p.is_dir() and (p / "telemetry.h5").exists()):
+            meta = json.loads((ep_dir / "meta.json").read_text(encoding="utf-8"))
+            fps = float(meta.get("fps", 10.0))
+            intr_all = meta.get("extra", {}).get("camera_intrinsics", {})
 
-        fg_reader = imageio.get_reader(str(ep_dir / "videos" / "third_person_fg.mp4"))
-        fg_frames = [np.asarray(f, dtype=np.uint8) for f in fg_reader]
-        fg_reader.close()
+            with h5py.File(ep_dir / "telemetry.h5", "r") as fh:
+                tp_c2w = fh["cameras/third_person_c2w"][:]
+                front_c2w = fh["cameras/cam_front_c2w"][:]
+                fg_depth_tp = fh["sensors/fg_depth_third_person"][:]
 
-        bg_tp_rgbs, bg_tp_depths, bg_tp_alphas = _render_gs2d_views(
-            gs2d_repo, model_dir, iteration, [m for m in tp_c2w], intr_all["third_person"]
-        )
-        bg_front_rgbs, _, _ = _render_gs2d_views(
-            gs2d_repo, model_dir, iteration, [m for m in front_c2w], intr_all["cam_front"]
-        )
+            fg_reader = imageio.get_reader(str(ep_dir / "videos" / "third_person_fg.mp4"))
+            fg_frames = [np.asarray(f, dtype=np.uint8) for f in fg_reader]
+            fg_reader.close()
 
-        params = req.get("params", {})
-        depth_bias_m = float(params.get("depth_bias_m", 0.25))
-        comp_tp: list[np.ndarray] = []
-        side_by_side: list[np.ndarray] = []
-        for fg_rgb, fg_d, bg_rgb, bg_d, bg_a, front_rgb in zip(
-            fg_frames, fg_depth_tp, bg_tp_rgbs, bg_tp_depths, bg_tp_alphas, bg_front_rgbs, strict=True
-        ):
-            merged = zbuffer_composite_frame(
-                fg_rgb, fg_d, bg_rgb, bg_d, depth_bias_m=depth_bias_m, bg_alpha=bg_a
+            bg_tp_rgbs, bg_tp_depths, bg_tp_alphas = _render_gs2d_views(
+                gs2d_repo, model_dir, iteration, [m for m in tp_c2w], intr_all["third_person"]
             )
-            comp_tp.append(merged)
-            side_by_side.append(np.concatenate([merged, front_rgb], axis=1))
+            bg_front_rgbs, _, _ = _render_gs2d_views(
+                gs2d_repo, model_dir, iteration, [m for m in front_c2w], intr_all["cam_front"]
+            )
 
-        out_mp4 = demos_dir / f"{ep_dir.name}_gs2d_sync_demo.mp4"
-        with imageio.get_writer(str(out_mp4), fps=fps, codec="libx264", quality=8, macro_block_size=1) as wr:
-            for frame in side_by_side:
-                wr.append_data(np.ascontiguousarray(frame))
-        exported_videos.append(str(out_mp4))
+            params = req.get("params", {})
+            depth_bias_m = float(params.get("depth_bias_m", 0.25))
+            comp_tp: list[np.ndarray] = []
+            side_by_side: list[np.ndarray] = []
+            for fg_rgb, fg_d, bg_rgb, bg_d, bg_a, front_rgb in zip(
+                fg_frames, fg_depth_tp, bg_tp_rgbs, bg_tp_depths, bg_tp_alphas, bg_front_rgbs, strict=True
+            ):
+                merged = zbuffer_composite_frame(
+                    fg_rgb, fg_d, bg_rgb, bg_d, depth_bias_m=depth_bias_m, bg_alpha=bg_a
+                )
+                comp_tp.append(merged)
+                side_by_side.append(np.concatenate([merged, front_rgb], axis=1))
 
-    write_json(out_dir / "demo_manifest.json", {"videos": exported_videos})
+            out_mp4 = demos_dir / f"{ep_dir.name}_gs2d_sync_demo.mp4"
+            with imageio.get_writer(str(out_mp4), fps=fps, codec="libx264", quality=8, macro_block_size=1) as wr:
+                for frame in side_by_side:
+                    wr.append_data(np.ascontiguousarray(frame))
+            exported_videos.append(str(out_mp4))
+
+        manifest = {"videos": exported_videos}
+    write_json(out_dir / "demo_manifest.json", manifest)
+    write_json(demos_dir / "gs2d_sync_demo_manifest.json", manifest)
     rec = ArtifactRecord(
         kind=ArtifactKind.EVAL_RESULT,
         artifact_id=out_dir.name,

@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import shutil
 import subprocess
 import tempfile
 from contextlib import ExitStack
@@ -29,6 +30,7 @@ from wf.integrations.gs2d.op import GS2DCompositeDemoOp
 from wf.integrations.gs2d.tls_depth import (
     load_tls_points,
     project_tls_depth,
+    summarize_depth_ranges,
     summarize_render_depth,
 )
 from wf.integrations.gs2d.view_ab import run_artifact
@@ -41,6 +43,7 @@ from wf.integrations.gs2d.worker import (
 
 CAMERAS = ("third_person", "cam_front")
 ONBOARD_CAMERAS = ("cam_front", "cam_back", "cam_left", "cam_right")
+ONBOARD_HOLDOUT_TIMES_S = (1.5, 2.52, 4.68, 7.98, 8.52, 11.52, 14.52, 16.98, 18.48)
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -205,6 +208,18 @@ def _audit_recorded_front_depth(
     })
 
 
+def _continuous_ground(mask: np.ndarray, depth: np.ndarray) -> np.ndarray:
+    stable = mask.copy()
+    padded = np.pad(mask, 1, constant_values=False)
+    padded_depth = np.pad(depth, 1, constant_values=np.nan)
+    h, w = mask.shape
+    for dy, dx in ((0, 1), (1, 0), (1, 2), (2, 1)):
+        adjacent = np.s_[dy : dy + h, dx : dx + w]
+        with np.errstate(invalid="ignore"):
+            stable &= padded[adjacent] & (np.abs(padded_depth[adjacent] - depth) <= 0.03)
+    return stable
+
+
 def _compare_background(
     reference: dict[str, np.ndarray],
     near: np.ndarray,
@@ -217,6 +232,7 @@ def _compare_background(
     median_depth: np.ndarray | None = None,
     detail_tolerance_m: float = 0.05,
     soft_detail: bool = False,
+    photo_weight: float = 0.65,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any], np.ndarray]:
     """Repair nearby TLS ground rays and transfer photo detail on aligned ground."""
     ref_depth = reference["depth"]
@@ -241,6 +257,17 @@ def _compare_background(
         replace = supported & (missing | late)
         aligned = supported & valid & ~early & ~late & (gs_alpha >= 0.95)
         rgb[aligned] = np.rint(0.35 * rgb[aligned] + 0.65 * photo_rgb[aligned]).astype(np.uint8)
+        strong = np.zeros_like(aligned)
+        if photo_weight > 0.65:
+            # Keep the usual blend at obstacle silhouettes and atlas boundaries.
+            interior = supported & np.isfinite(ref_depth) & (ref_depth <= 1.2)
+            strong = (
+                aligned & _continuous_ground(interior, ref_depth)
+                & (difference >= -0.025) & (difference <= 0.075)
+            )
+            rgb[strong] = np.rint(
+                (1 - photo_weight) * gs_rgb[strong] + photo_weight * photo_rgb[strong]
+            ).astype(np.uint8)
         guided = np.zeros_like(aligned)
         if median_depth is not None:
             with np.errstate(invalid="ignore"):
@@ -263,14 +290,7 @@ def _compare_background(
         soft = np.zeros_like(aligned)
         if soft_detail and median_depth is not None and tolerance_m > detail_tolerance_m:
             # Require a locally continuous measured ground patch clear of mask boundaries.
-            stable = supported & np.isfinite(ref_depth) & (ref_depth <= 1.2)
-            padded_ground = np.pad(stable, 1, constant_values=False)
-            padded_depth = np.pad(ref_depth, 1, constant_values=np.nan)
-            h, w = near.shape
-            for dy, dx in ((0, 1), (1, 0), (1, 2), (2, 1)):
-                with np.errstate(invalid="ignore"):
-                    local_delta = np.abs(padded_depth[dy : dy + h, dx : dx + w] - ref_depth)
-                stable &= padded_ground[dy : dy + h, dx : dx + w] & (local_delta <= 0.03)
+            stable = _continuous_ground(supported & np.isfinite(ref_depth) & (ref_depth <= 1.2), ref_depth)
             soft = (
                 stable & valid & (gs_alpha < 0.95)
                 & (difference > detail_tolerance_m) & (difference <= tolerance_m)
@@ -289,6 +309,7 @@ def _compare_background(
             "photo_ground_detail_pixels": int((aligned | guided | soft).sum()),
             "photo_ground_dual_depth_detail_pixels": int(guided.sum()),
             "photo_ground_soft_detail_pixels": int(soft.sum()),
+            "photo_ground_strong_detail_pixels": int(strong.sum()),
         }
     rgb[replace], depth[replace], alpha[replace] = source_color[replace], ref_depth[replace], 1.0
 
@@ -341,9 +362,11 @@ def _run_replay(payload: dict[str, Any]) -> None:
         if scan_path.is_file():
             scan = load_tls_points(scan_path)
 
-    preview_count = write_low_altitude_audit(
-        gs2d_repo, model_dir, iteration, spec_path, output / "low_alt_audit"
-    )
+    preview_count = 0
+    if not payload.get("demo_only"):
+        preview_count = write_low_altitude_audit(
+            gs2d_repo, model_dir, iteration, spec_path, output / "low_alt_audit"
+        )
     rows = 0
     videos = []
     with (output / "frames.jsonl").open("w", encoding="utf-8") as log:
@@ -429,6 +452,7 @@ def _run_replay(payload: dict[str, Any]) -> None:
                                     else None,
                                     detail_tolerance_m=detail_tolerance or 0.05,
                                     soft_detail=bool(payload.get("ground_soft_detail", False)),
+                                    photo_weight=float(payload.get("ground_photo_weight", 0.65)),
                                 )
                             )
                             xyz = pose[:3, 3]
@@ -532,6 +556,7 @@ def _run_replay(payload: dict[str, Any]) -> None:
                                             continue
                                         ref = project_tls_depth(points, pose, audit_w, audit_h, *fov, max_depth_m=limit)
                                         row[key] = summarize_render_depth(ref, gs_depth[uv], gs_alpha[uv])
+                                        row[key]["depth_ranges"] = summarize_depth_ranges(ref, gs_depth[uv], gs_alpha[uv])
                                         evidence[f"{key}_m"] = ref
                                 if ground_photo is not None:
                                     evidence.update(
@@ -570,6 +595,7 @@ def _run_replay(payload: dict[str, Any]) -> None:
             "depth_tolerance_m": payload["tolerance_m"],
             "ground_detail_tolerance_m": detail_tolerance,
             "ground_soft_detail": bool(payload.get("ground_soft_detail", False)),
+            "ground_photo_weight": float(payload.get("ground_photo_weight", 0.65)),
             "audit_tls_points": visual_tls_path,
             "audit_max_depth_m": payload.get("audit_max_depth_m") if visual_tls_path else None,
             "keyframe_png_columns": [
@@ -589,6 +615,67 @@ def _run_replay(payload: dict[str, Any]) -> None:
         },
     )
 
+
+
+def _prepare_ground_texture(scene: Path, visual_scene: Path, scratch: Path) -> dict[str, Any]:
+    extra = _load_json(scene / "scene_graph.json")["extra"]
+    capture = _ground_texture_capture_dir(scene, visual_scene)
+    spec_path = scene / extra["terrain_spec_relpath"]
+    surface = load_ground_surface(spec_path.parent, _load_json(spec_path))
+    texture, stats = build_ground_texture(capture, surface)
+    path = scratch / "ground_texture.npz"
+    texture.save(path)
+    stats["raw_capture_dir"] = str(capture)
+    print(f"Ground photo coverage: {stats['atlas_covered_fraction']:.1%} of atlas", flush=True)
+    return {"path": str(path), "stats": stats}
+
+
+def publish_sync_demos(report: Path, demos_dir: Path) -> dict[str, Any]:
+    """Publish already rendered, two-column textured videos to their canonical names."""
+    summary = _load_json(report / "summary.json")
+    if summary["cameras"] != list(CAMERAS) or not summary.get("ground_texture") or not summary["videos"]:
+        raise ValueError("Expected completed third-person/front textured demos")
+    demos_dir.mkdir(parents=True, exist_ok=True)
+    videos = []
+    with tempfile.TemporaryDirectory(prefix=".sync_demo_", dir=demos_dir) as stage:
+        files = []
+        for video in summary["videos"]:
+            source = report / video
+            dest = demos_dir / f"{source.parent.name}_gs2d_sync_demo.mp4"
+            if not source.stat().st_size:
+                raise ValueError(f"Empty demo: {source}")
+            temporary = Path(stage) / dest.name
+            shutil.copyfile(source, temporary)
+            files.append((temporary, dest))
+        for temporary, dest in files:
+            temporary.replace(dest)
+            videos.append(str(dest))
+    return {**summary, "videos": videos}
+
+
+def render_sync_photo_demos(source: dict[str, Any], demos_dir: Path) -> dict[str, Any]:
+    """Render the standard report from saved poses using the replay ground compositor."""
+    params = source.get("params", {})
+    scene = Path(source["inputs"]["scene_asset"])
+    visual_run = params.get("visual_run")
+    visual_scene = _matched_visual_scene(scene, Path(visual_run)) if visual_run else scene
+    photo_weight = float(params.get("ground_photo_weight", 1.0))
+    if not 0.65 <= photo_weight <= 1.0:
+        raise ValueError("ground_photo_weight must be in [0.65, 1]")
+    demos_dir.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("MUJOCO_GL", "egl")
+    with tempfile.TemporaryDirectory(prefix=".geometry_replay_", dir=demos_dir) as temp:
+        scratch = Path(temp)
+        photo_config = _prepare_ground_texture(scene, visual_scene, scratch)
+        episodes = _prepare_reference(source, scratch, [], True)
+        report = scratch / "report"
+        _run_replay({
+            "source": source, "visual_scene": str(visual_scene), "references": str(scratch),
+            "output": str(report), "episodes": episodes, "video": True,
+            "ground_texture": photo_config, "ground_photo_weight": photo_weight,
+            "ground_range_m": 8.0, "tolerance_m": 0.10, "demo_only": True,
+        })
+        return publish_sync_demos(report, demos_dir)
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -630,6 +717,14 @@ def main() -> None:
     parser.add_argument("--audit-tls-points", type=Path, help="Additional NPY visual TLS in rollout coordinates")
     parser.add_argument("--audit-max-depth-m", type=float, default=40.0)
     parser.add_argument("--output", type=Path, help="New report directory")
+    parser.add_argument(
+        "--ground-photo-weight", type=float, default=0.65,
+        help="Photo color weight on confident, continuous and aligned near ground",
+    )
+    parser.add_argument(
+        "--publish-sync-demo", action="store_true",
+        help="Publish the two-column textured replay to the run's standard demo path",
+    )
     parser.add_argument("--ground-range-m", type=float, default=8.0)
     parser.add_argument("--depth-tolerance-m", type=float, default=0.10)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
@@ -646,7 +741,12 @@ def main() -> None:
         parser.error("Expected a saved gs2d.composite_demo request")
     scene = Path(source["inputs"]["scene_asset"])
     visual_scene = _matched_visual_scene(scene, args.visual_run) if args.visual_run else scene
-    times = args.time or [0.0, 1.3, 1.5, 1.7, 4.5, 4.7, 4.9]
+    default_times = ONBOARD_HOLDOUT_TIMES_S if args.four_views else (0.0, 1.3, 1.5, 1.7, 4.5, 4.7, 4.9)
+    times = args.time or list(default_times)
+    if not 0.65 <= args.ground_photo_weight <= 1.0 or (args.ground_photo_weight != 0.65 and not args.ground_texture):
+        parser.error("--ground-photo-weight must be in [0.65, 1] and needs --ground-texture")
+    if args.publish_sync_demo and (not args.ground_texture or not args.video or args.four_views or args.depth_audit_only):
+        parser.error("--publish-sync-demo requires --ground-texture --video and the two-column layout")
     if any(not math.isfinite(t) or t < 0 for t in times):
         parser.error("--time must be a finite nonnegative video timestamp")
     if any(not math.isfinite(v) or v <= 0 for v in (args.ground_range_m, args.depth_tolerance_m)):
@@ -687,25 +787,7 @@ def main() -> None:
             report.rename(output)
             print(f"Recorded depth audit: {output}")
             return
-        photo_config = None
-        if args.ground_texture:
-            extra = _load_json(scene / "scene_graph.json")["extra"]
-            try:
-                texture_capture = _ground_texture_capture_dir(scene, visual_scene)
-            except ValueError as exc:
-                parser.error(str(exc))
-            spec_path = scene / extra["terrain_spec_relpath"]
-            surface = load_ground_surface(spec_path.parent, _load_json(spec_path))
-            texture, stats = build_ground_texture(texture_capture, surface)
-            stats["raw_capture_dir"] = str(texture_capture)
-            texture_path = scratch / "ground_texture.npz"
-            texture.save(texture_path)
-            photo_config = {"path": str(texture_path), "stats": stats}
-            print(
-                f"Ground photo coverage: {stats['atlas_covered_fraction']:.1%} of atlas "
-                f"({stats['photos_with_texture_samples']}/{stats['training_photos']} photos)",
-                flush=True,
-            )
+        photo_config = _prepare_ground_texture(scene, visual_scene, scratch) if args.ground_texture else None
         cameras = ONBOARD_CAMERAS if args.four_views else CAMERAS
         episodes = _prepare_reference(source, scratch, times, args.video, cameras)
         payload = scratch / "replay.json"
@@ -724,6 +806,7 @@ def main() -> None:
                 "ground_texture": photo_config,
                 "ground_detail_tolerance_m": args.ground_detail_m,
                 "ground_soft_detail": args.ground_soft_detail,
+                "ground_photo_weight": args.ground_photo_weight,
                 "audit_tls_points": str(args.audit_tls_points.resolve(strict=True)) if args.audit_tls_points else None,
                 "audit_max_depth_m": args.audit_max_depth_m,
             },
@@ -740,6 +823,10 @@ def main() -> None:
             check=True,
         )
         (scratch / "report").rename(output)
+    if args.publish_sync_demo:
+        demos_dir = Path(source["run_dir"]) / "report" / "demos"
+        manifest = publish_sync_demos(output, demos_dir)
+        write_json(demos_dir / "gs2d_sync_demo_manifest.json", manifest)
     print(f"Geometry replay report: {output}")
 
 

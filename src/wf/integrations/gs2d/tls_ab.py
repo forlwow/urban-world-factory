@@ -16,7 +16,11 @@ import numpy as np
 from wf.core.artifacts import ArtifactKind, compute_short_hash
 from wf.core.runner import DAGRunner, Recipe, _current_git_info
 from wf.core.storage import DataRootManager, write_json
-from wf.integrations.gs2d.replay import ONBOARD_CAMERAS, _matched_visual_scene
+from wf.integrations.gs2d.replay import (
+    ONBOARD_CAMERAS,
+    ONBOARD_HOLDOUT_TIMES_S,
+    _matched_visual_scene,
+)
 from wf.integrations.gs2d.tls_depth import load_tls_points
 from wf.integrations.gs2d.view_ab import run_artifact
 from wf.native.oxford_spires_ingest import read_pcd_xyz
@@ -59,7 +63,7 @@ def _wide_scan(raw: Path, pcd: Path, margin_m: float, *, allow_empty: bool = Fal
 
 
 def _onboard_views(
-    rollout: Path, scene_id: str, held_out_times: tuple[float, ...] = (1.5, 4.68, 7.98, 11.52, 16.98),
+    rollout: Path, scene_id: str, held_out_times: tuple[float, ...] = ONBOARD_HOLDOUT_TIMES_S,
 ) -> list[dict[str, Any]]:
     """Sample saved S10 poses, leaving out the windows used for acceptance."""
     views = []
@@ -115,10 +119,13 @@ def _file_signature(path: Path) -> dict[str, Any]:
 def run_ab(
     candidate: Path, run_id: str, gpu: int, *, pcd: Path | None, margin_m: float,
     onboard_run: Path | None, prepare_only: bool = False, max_depth_m: float = 15.0,
-    side_photo_depth: bool = False,
+    side_photo_depth: bool = False, far_weight: float = 0.05, far_loss: str = "metric",
+    filter_far_occlusion: bool = False, shuffle_route_views: bool = False,
 ) -> Path:
     if not math.isfinite(max_depth_m) or max_depth_m <= 0.25:
         raise ValueError("TLS depth limit must exceed 0.25 m")
+    if not math.isfinite(far_weight) or far_weight < 0 or far_loss not in ("metric", "relative"):
+        raise ValueError("Expected nonnegative finite TLS far weight and metric or relative far loss")
     recipe = Recipe.from_yaml(candidate / "recipe_snapshot.yaml")
     [ingest, recon] = [step for step in recipe.steps if step.enabled]
     if (
@@ -143,11 +150,15 @@ def run_ab(
     target = data_root.run_dir(run_id)
     inputs = target / "inputs"
     inputs.mkdir(exist_ok=True)
+    settings = {
+        "tls_far_weight": far_weight, "tls_far_loss": far_loss,
+        "tls_far_occlusion_filter": filter_far_occlusion, "tls_shuffle_route_views": shuffle_route_views,
+    }
     provenance: dict[str, Any] = {
         "candidate": str(candidate), "raw_capture": str(raw), "max_depth_m": max_depth_m,
-        "side_photo_depth": side_photo_depth,
+        "side_photo_depth": side_photo_depth, **settings,
     }
-    recon.params["tls_max_depth_m"] = max_depth_m
+    recon.params.update(settings, tls_max_depth_m=max_depth_m)
     if side_photo_depth:
         recon.params["tls_side_photo_depth"] = True
     if pcd is not None:
@@ -159,6 +170,7 @@ def run_ab(
         )
         _matched_visual_scene(Path(source["inputs"]["scene_asset"]), candidate)
         rollout = Path(source["inputs"]["rollout_episode"])
+        provenance["onboard_holdout_times_s"] = list(ONBOARD_HOLDOUT_TIMES_S)
         provenance["onboard"] = [
             _file_signature(path)
             for path in sorted(rollout.glob("*/*"))
@@ -188,7 +200,10 @@ def run_ab(
     if rollout is not None:
         view_file = inputs / "onboard_views.json"
         if not view_file.is_file():
-            write_json(view_file, {"views": _onboard_views(rollout, recon.params["scene_id"])})
+            write_json(view_file, {
+                "views": _onboard_views(rollout, recon.params["scene_id"]),
+                "holdout_times_s": list(ONBOARD_HOLDOUT_TIMES_S),
+            })
         recon.params["tls_onboard_views"] = str(view_file)
     if not provenance_file.is_file():
         write_json(provenance_file, provenance)
@@ -220,6 +235,10 @@ def main() -> None:
     parser.add_argument("--max-depth-m", type=float, default=15.0)
     parser.add_argument("--include-side-photo-depth", action="store_true")
     parser.add_argument("--onboard-run", type=Path, help="Baseline run with saved four-view rollout")
+    parser.add_argument("--far-weight", type=float, default=0.05)
+    parser.add_argument("--far-loss", choices=("metric", "relative"), default="metric")
+    parser.add_argument("--far-occlusion-filter", action="store_true")
+    parser.add_argument("--shuffle-route-views", action="store_true")
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
     candidate = args.candidate.resolve()
@@ -246,6 +265,8 @@ def main() -> None:
         prepare_only=args.prepare_only,
         max_depth_m=args.max_depth_m,
         side_photo_depth=args.include_side_photo_depth,
+        far_weight=args.far_weight, far_loss=args.far_loss,
+        filter_far_occlusion=args.far_occlusion_filter, shuffle_route_views=args.shuffle_route_views,
     )
     print(f"Visual TLS experiment: {path}")
 

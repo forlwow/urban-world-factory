@@ -102,3 +102,48 @@ wf run recipes/w3_oxford_keble_demo.yaml --gpu 1 \
 ```
 
 闭环轨迹按实际航向进入倒退。检查该 run 的 QA 与 `report/diagnostics/ep_00000_contacts.json`，核对轮地、机身及障碍物接触。动作完成度与阶段切换记录在同目录的 `ep_00000_motion.json`。
+
+
+## 五、复用闭环轨迹重导带实拍地面的主视频
+
+已跑完的闭环轨迹可直接重导。已有 gs2d 环境如缺 MuJoCo，需要先在该环境补装。启动回放的 Python 环境也需要 MuJoCo。原盘需要保留闭环 H5、第三人称前景视频、TLS 工件和候选模型的照片。
+
+```bash
+source scripts/env_workspace.sh
+closed="$WM_DATA_ROOT/02_runs/W03_keble04_demo_closed_loop"
+side="$WM_DATA_ROOT/02_runs/W03_keble04_side_ab"
+conda run -n "${GS2D_CONDA_ENV:-gs2d}" python -c 'import mujoco' \
+  || conda run -n "${GS2D_CONDA_ENV:-gs2d}" python -m pip install mujoco
+
+python -m wf.integrations.gs2d.replay "$closed" --gpu 1 --visual-run "$side" \
+  --ground-texture --ground-photo-weight 1 --video --publish-sync-demo \
+  --output "$closed/report/diagnostics/side_ab_textured_sync"
+```
+
+检查 `report/demos/ep_00000_gs2d_sync_demo.mp4` 及同目录的 `gs2d_sync_demo_manifest.json`。回放目录保留补洞、晚命中和颜色融合的逐帧计数。若需多次对照，为每次回放传入新的 `--output`。对新配方运行，Keble 默认将实拍地面直接导入主视频。直接 resume 已有的闭环 run 会使用原有视觉工件，以上命令可指定 `side_ab`。
+
+接下来按同一条闭环轨迹训练并核对四向视角。先只开 15–40 m 远距项，再单独增加录制机位或测试其它远距开关。两次训练使用相同照片和留出集，近距监督只用原扫描。
+
+```bash
+pcd="$WM_DATA_ROOT/01_artifacts/raw_captures/oxford_spires_keble_04_source/gt_cloud_merged.pcd"
+for run in W03_keble04_wide_tls_split W03_keble04_wide_tls_split_onboard; do
+  extra=()
+  if [[ "$run" == *_onboard ]]; then
+    extra=(--onboard-run "$closed")
+  fi
+  python -m wf.integrations.gs2d.tls_ab "$side" --gpu 1 \
+    --wide-tls-pcd "$pcd" --margin-m 30 --max-depth-m 40 --far-weight 0.05 \
+    --run-id "$run" "${extra[@]}"
+done
+
+wide="$WM_DATA_ROOT/02_runs/W03_keble04_wide_tls_split"
+onboard="$WM_DATA_ROOT/02_runs/W03_keble04_wide_tls_split_onboard"
+for model in "$side" "$wide" "$onboard"; do
+  python -m wf.integrations.gs2d.replay "$closed" --gpu 1 --four-views \
+    --visual-run "$model" --audit-tls-points "$wide/inputs/visual_tls_points.npy" \
+    --ground-texture --ground-photo-weight 1 \
+    --output "$closed/report/diagnostics/${model##*/}_four_views"
+done
+```
+
+默认四向关键帧与录制机位的训练留出相同。比较 `wide_tls_scan_depth.depth_ranges` 的有效射线、P95 和提前超过 10 cm 的比例，尤其是转身段。基准和候选共用一份 TLS 投影。需要完整四宫格视频时加 `--video`。每个新 run 可独立设置 `--far-loss relative`、`--far-occlusion-filter` 或 `--shuffle-route-views`。物理参考与录制深度的差异可用 `replay "$closed" --depth-audit-only --time 15.18` 单独复查。
