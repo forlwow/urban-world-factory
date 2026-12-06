@@ -30,7 +30,7 @@ urban-world-factory/
 ├── configs/               # 静态配置（robots/lynx_s10.yaml、scenes/、integrations/）
 ├── recipes/               # YAML 实验配方（插层/删层/换库/A-B 基准对比）
 ├── scripts/               # 第三方库拉取/补丁快照脚本、本地 Git 保护钩子安装脚本
-├── docs/                  # 架构、开发硬约定、数据契约、单卡运维、S10 实采 SOP 与 8 周路线图
+├── docs/                  # 按方向分轨的文档（公共规范 + physics/ 物理仿真 + rendering/ 场景渲染 + capture/ 真机采集）
 └── tests/                 # 纯 CPU 自动化测试（契约、DAG 插删、核验规则、端到端冒烟）
 ```
 
@@ -82,7 +82,11 @@ ruff check src tests scripts
 
 ---
 
-## 核心约定文档索引（新成员 / 跨机器必读）
+## 核心约定与分方向文档索引（新成员 / 跨机器必读）
+
+总导航见 [docs/README.md](docs/README.md)。
+
+### 公共内核、规范与运维
 
 | 文档 | 内容说明 |
 | :--- | :--- |
@@ -90,5 +94,12 @@ ruff check src tests scripts
 | [docs/CONVENTIONS.md](docs/CONVENTIONS.md) | **开发硬约定**：防乱铁律、插件编写规范、第三方库修改三档管理、Git 分支与 PR 合并规范 |
 | [docs/DATA_CONTRACT.md](docs/DATA_CONTRACT.md) | `$WM_DATA_ROOT` 输出四区结构、5 大工件目录清单、`telemetry.h5` + `qa.json` 字段定义 |
 | [docs/SERVER_SINGLE_GPU_GUIDE.md](docs/SERVER_SINGLE_GPU_GUIDE.md) | 间歇可用双 4090 服务器单卡运行手册、显存账本与跨机 `rsync --resume` 指南 |
-| [docs/S10_CAPTURE_SOP.md](docs/S10_CAPTURE_SOP.md) | 云深处 Lynx S10 Pro 校园 10 分钟实采检查清单（四目广角 + 双多线雷达 + ROS2） |
 | [docs/WEEKLY_ROADMAP.md](docs/WEEKLY_ROADMAP.md) | 8 周推进路线与每周组会汇报产出清单 |
+
+### 按研发方向分轨文档
+
+| 方向 | 入口文档 | 核心内容 |
+| :--- | :--- | :--- |
+| **物理仿真与动力学** | [docs/physics/README.md](docs/physics/README.md) | [S10 物理诊断与参数标定矩阵](docs/physics/S10_PHYSICS_DIAGNOSIS.md)、[真机 SysID 标定清单](docs/physics/S10_CALIBRATION_AND_SYSID.md)（独立追踪 [Issue #4](https://github.com/forlwow/urban-world-factory/issues/4)） |
+| **场景重建与视觉渲染** | [docs/rendering/README.md](docs/rendering/README.md) | 当前 2DGS 实验（[PR #3](https://github.com/forlwow/urban-world-factory/pull/3)）与下一阶段 **3DGS + LiDAR** 切换规划及接口契约 |
+| **真机采集与传感器对齐** | [docs/capture/README.md](docs/capture/README.md) | [云深处 Lynx S10 Pro 校园 10 分钟实采 SOP](docs/capture/S10_CAPTURE_SOP.md) 与传感器标定回填入口 |
