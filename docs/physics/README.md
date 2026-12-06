@@ -28,13 +28,27 @@
 
 ## 分阶段落地路线
 
-- **Phase 1（CPU 离线回归基准）**：建立涵盖 `平地 + 噪声 hfield + 8/10 cm 台阶 + 12° 坡 + 原地/弧线转向` 的自动化物理回归测试，自动检测 `z_std`、帧间 `dz`、力矩饱和率、轮速翻号次数、爬阶完成度与转向收敛。
-- **Phase 2（MuJoCo 底座修复与参数标定）**：
-  - 解耦 MuJoCo 步长（`0.001 / 0.002 s`）与 Isaac Lab 200 Hz 常量，补齐四轮 `dof_armature = 0.0005`；
-  - 抽取通用点云碰撞地形生成器 `src/wf/native/terrain_hfield.py`（低分位数 + 保边平滑去噪）；
-  - 增加出生静置预热、速度指令加减速斜坡与第三人称相机 Z 轴平滑；
-  - 在多场景基准上标定轮-地摩擦系数（兼顾 8/10 cm 台阶爬升与转向）及闭环转向参数。
-- **Phase 3（真机 SysID 与中期升级）**：
+- **Phase 1（CPU 离线回归基准 — 已完成）**：
+  - 独立基准脚本 [`scripts/bench_s10_physics.py`](../../scripts/bench_s10_physics.py) 与自动化回归测试 [`tests/test_s10_physics_regression.py`](../../tests/test_s10_physics_regression.py)，覆盖 `flat_cruise`、`noisy_hfield_raw` vs `noisy_hfield_smoothed`（含 8 cm 路缘保边检验）、`stairs_8cm`、`stairs_10cm`、`spin_ccw`/`spin_cw`、`arc_turn` 以及端到端 `external_scene` + L4a 校验。
+- **Phase 2（MuJoCo 底座修复与参数标定 — 已完成）**：
+  - 解耦 MuJoCo 步长（`MUJOCO_SIM_DT_SEC = 0.001 s` / `MUJOCO_POLICY_DECIMATION = 20`）与 Isaac Lab 200 Hz 常量，补齐四轮 `dof_armature = 0.0005`（[`s10_campus_cfg.py`](../../src/wf/integrations/deeprobotics_s10/ext/s10_campus_cfg.py)、[`worker.py`](../../src/wf/integrations/deeprobotics_s10/worker.py)）；
+  - 抽取通用点云碰撞地形生成器 [`src/wf/native/terrain_hfield.py`](../../src/wf/native/terrain_hfield.py)（逐格 15% 分位数 + 3×3 中值 + `4 cm` 保边平滑，噪声 hfield `z_std` 由 `11.08 mm → 0.79 mm`，8 cm 路缘高度保留 `100.2%`）；
+  - 落地 `0.425 m` 稳态出生高度 + `0.4 s` 零速静置预热、`CommandSlewLimiter` 加减速斜坡、`2.0°` 航向保持死区、世界系 `third_person` 相机 Z 轴低通平滑（`tau = 0.25 s`），并将程序化楼梯默认摩擦标定为 `S10_DEFAULT_STAIR_FRICTION = 1.45`（平地/外部点云保持 `1.0`），兼顾 8 cm 与 10 cm 垂直台阶爬升。
+  - **实测回归结果（MuJoCo 4.1.0 + 官方 `S10.xml` + `policy.onnx`）**：7/7 物理稳定门禁全过（旧 `dt=0.005 s` 基线 0/7）；`w2_s10_mujoco_cpu.yaml` 端到端 3/3 轨迹（含 5 路渲染视频、深度与双 LiDAR）100% 通过 L4a 物理核验。
+- **Phase 3（真机 SysID 与中期升级 — 待进行）**：
   - 采集真机 2 分钟标定包完成质量/摩擦/延迟对齐；
   - 在 4090 上收口 `Isaac Sim 5.1.0 + Isaac Lab 2.3.2` 后端并补齐前景导出；
   - 在 `DeepRoboticsLab/rl_training` 上按需重训高抬腿对称旋转与 12–20 cm 楼梯策略权重。
+
+## 快速复现验证
+
+```bash
+# 纯 CPU 单元测试（CI 等价）
+pytest -v
+
+# 含真 MuJoCo + ONNX 全量物理回归
+S10_MJCF_XML=/path/to/S10.xml S10_POLICY_ONNX=/path/to/policy.onnx pytest -v
+
+# 7 场景离线物理稳定性基准
+python scripts/bench_s10_physics.py --xml /path/to/S10.xml --policy /path/to/policy.onnx
+```
