@@ -106,6 +106,19 @@ def _edge_preserving_smooth_2d(
     return out
 
 
+def _clean_finite_xyz(pts_local: np.ndarray) -> np.ndarray:
+    """Validate and return a finite ``[N, 3]`` float64 XYZ array with at least 4 points."""
+    pts = np.asarray(pts_local, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] < 3 or len(pts) < 4:
+        raise ValueError("Need at least 4 finite XYZ points to build terrain heightfield")
+    pts = pts[:, :3]
+    finite = np.all(np.isfinite(pts), axis=1)
+    pts = pts[finite]
+    if len(pts) < 4:
+        raise ValueError("Need at least 4 finite XYZ points to build terrain heightfield")
+    return pts
+
+
 def rasterize_ground_heightfield(
     pts_local: np.ndarray,
     *,
@@ -121,16 +134,9 @@ def rasterize_ground_heightfield(
     """Project local metric XYZ points into an edge-preserving ground elevation grid.
 
     Returns ``(filled_grid [nrow, ncol], grid_meta)`` where ``grid[iy, ix]`` stores
-    elevation in meters with ``iy = 0`` at ``y_min`` and ``ix = 0`` at ``x_min``.
+    elevation in meters with ``iy = 0`` at ``gy_min`` and ``ix = 0`` at ``gx_min``.
     """
-    pts = np.asarray(pts_local, dtype=np.float64)
-    if pts.ndim != 2 or pts.shape[1] < 3 or len(pts) < 4:
-        raise ValueError("Need at least 4 finite XYZ points to build terrain heightfield")
-    pts = pts[:, :3]
-    finite = np.all(np.isfinite(pts), axis=1)
-    pts = pts[finite]
-    if len(pts) < 4:
-        raise ValueError("Need at least 4 finite XYZ points to build terrain heightfield")
+    pts = _clean_finite_xyz(pts_local)
 
     if not (0.0 <= ground_percentile <= 50.0):
         raise ValueError(f"ground_percentile must be in [0, 50], got {ground_percentile}")
@@ -139,12 +145,18 @@ def rasterize_ground_heightfield(
     x_max, y_max = float(pts[:, 0].max()), float(pts[:, 1].max())
     span_x = max(x_max - x_min, 1.0)
     span_y = max(y_max - y_min, 1.0)
+    cx_center = 0.5 * (x_min + x_max)
+    cy_center = 0.5 * (y_min + y_max)
+    gx_min = cx_center - 0.5 * span_x
+    gx_max = cx_center + 0.5 * span_x
+    gy_min = cy_center - 0.5 * span_y
+    gy_max = cy_center + 0.5 * span_y
 
     ncol = int(np.clip(round(span_x / cell_size_m) + 1, 16, max_grid_dim))
     nrow = int(np.clip(round(span_y / cell_size_m) + 1, 16, max_grid_dim))
 
-    ix = np.clip(((pts[:, 0] - x_min) / span_x * (ncol - 1)).astype(np.int32), 0, ncol - 1)
-    iy = np.clip(((pts[:, 1] - y_min) / span_y * (nrow - 1)).astype(np.int32), 0, nrow - 1)
+    ix = np.clip(((pts[:, 0] - gx_min) / span_x * (ncol - 1)).astype(np.int32), 0, ncol - 1)
+    iy = np.clip(((pts[:, 1] - gy_min) / span_y * (nrow - 1)).astype(np.int32), 0, nrow - 1)
     flat_idx = iy * ncol + ix
 
     # Clip extreme negative multipath outliers below 1st percentile - 10 cm
@@ -200,10 +212,15 @@ def rasterize_ground_heightfield(
         "x_max": x_max,
         "y_min": y_min,
         "y_max": y_max,
+        "gx_min": gx_min,
+        "gx_max": gx_max,
+        "gy_min": gy_min,
+        "gy_max": gy_max,
         "span_x": span_x,
         "span_y": span_y,
         "ix": ix,
         "iy": iy,
+        "valid_ground_cell": valid_ground_cell,
         "ground_filter": {
             "cell_size_m": float(cell_size_m),
             "ground_percentile": float(ground_percentile),
@@ -213,6 +230,74 @@ def rasterize_ground_heightfield(
         },
     }
     return filled, meta
+
+
+def _resolve_spawn_xy(
+    *,
+    spawn_xy: tuple[float, float] | None,
+    gmeta: dict[str, Any],
+    require_observed_ground: bool,
+    spawn_obs_radius_m: float,
+) -> tuple[float, float, int, int, bool]:
+    """Validate an explicit ``spawn_xy`` or select an observed ground spawn inside terrain bounds."""
+    nrow, ncol = int(gmeta["nrow"]), int(gmeta["ncol"])
+    x_min, x_max = float(gmeta["x_min"]), float(gmeta["x_max"])
+    y_min, y_max = float(gmeta["y_min"]), float(gmeta["y_max"])
+    gx_min, gx_max = float(gmeta["gx_min"]), float(gmeta["gx_max"])
+    gy_min, gy_max = float(gmeta["gy_min"]), float(gmeta["gy_max"])
+    span_x, span_y = float(gmeta["span_x"]), float(gmeta["span_y"])
+    valid_ground: np.ndarray = gmeta["valid_ground_cell"]
+
+    cell_x = np.linspace(gx_min, gx_max, ncol)
+    cell_y = np.linspace(gy_min, gy_max, nrow)
+    obs_iy, obs_ix = np.nonzero(valid_ground)
+    obs_x = cell_x[obs_ix]
+    obs_y = cell_y[obs_iy]
+    radius_sq = max(float(spawn_obs_radius_m), 0.0) ** 2
+
+    def _has_observed_ground(px: float, py: float) -> bool:
+        if obs_x.size == 0:
+            return False
+        dist_sq = (obs_x - px) ** 2 + (obs_y - py) ** 2
+        return bool(float(np.min(dist_sq)) <= radius_sq + 1e-12)
+
+    if spawn_xy is not None:
+        sx, sy = float(spawn_xy[0]), float(spawn_xy[1])
+        if not (np.isfinite(sx) and np.isfinite(sy)):
+            raise ValueError(f"spawn_xy must be finite, got {spawn_xy}")
+        if not (x_min - 1e-6 <= sx <= x_max + 1e-6 and y_min - 1e-6 <= sy <= y_max + 1e-6):
+            raise ValueError(
+                f"spawn_xy=({sx:.3f}, {sy:.3f}) lies outside terrain point-cloud bounds "
+                f"x=[{x_min:.3f}, {x_max:.3f}], y=[{y_min:.3f}, {y_max:.3f}]"
+            )
+        observed = _has_observed_ground(sx, sy)
+        if require_observed_ground and not observed:
+            raise ValueError(
+                f"spawn_xy=({sx:.3f}, {sy:.3f}) has no observed ground cells within "
+                f"{spawn_obs_radius_m:.2f} m"
+            )
+    else:
+        origin_in_bounds = x_min <= 0.0 <= x_max and y_min <= 0.0 <= y_max
+        if origin_in_bounds and _has_observed_ground(0.0, 0.0):
+            sx, sy = 0.0, 0.0
+            observed = True
+        elif obs_x.size > 0:
+            # Select observed ground cell nearest to the observed ground centroid
+            obs_cx = float(np.mean(obs_x))
+            obs_cy = float(np.mean(obs_y))
+            best = int(np.argmin((obs_x - obs_cx) ** 2 + (obs_y - obs_cy) ** 2))
+            sx, sy = float(obs_x[best]), float(obs_y[best])
+            observed = True
+        else:
+            if require_observed_ground:
+                raise ValueError("No observed ground cells found in point cloud for spawn placement")
+            sx = 0.5 * (x_min + x_max)
+            sy = 0.5 * (y_min + y_max)
+            observed = False
+
+    ix0 = int(np.clip(round((sx - gx_min) / span_x * (ncol - 1)), 0, ncol - 1))
+    iy0 = int(np.clip(round((sy - gy_min) / span_y * (nrow - 1)), 0, nrow - 1))
+    return sx, sy, ix0, iy0, observed
 
 
 def build_hfield_and_boxes_from_cloud(
@@ -228,7 +313,11 @@ def build_hfield_and_boxes_from_cloud(
     median_size: int = 3,
     smooth_passes: int = 1,
     edge_preserve_m: float = 0.04,
+    spawn_xy: tuple[float, float] | None = None,
+    spawn_yaw_rad: float = 0.0,
     spawn_height_offset_m: float = DEFAULT_SPAWN_HEIGHT_OFFSET_M,
+    require_observed_ground: bool = True,
+    spawn_obs_radius_m: float = 0.10,
     hfield_filename: str = "terrain_tls_hfield.png",
 ) -> dict[str, Any]:
     """Convert a local-frame metric point cloud into a MuJoCo ``hfield`` PNG + obstacle boxes.
@@ -237,7 +326,8 @@ def build_hfield_and_boxes_from_cloud(
     filtering so cobblestone/LiDAR noise pits do not induce wheel-unloading jitter while
     preserving crisp curbs and stair edges.
     """
-    pts = np.asarray(pts_local, dtype=np.float64)[:, :3]
+    # Filter non-finite points once so rasterization and obstacle extraction share identical indices
+    pts = _clean_finite_xyz(pts_local)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -259,7 +349,7 @@ def build_hfield_and_boxes_from_cloud(
     z_max = float(filled.max())
     elev_span = max(z_max - z_min, 0.02)
 
-    # MuJoCo PNG hfield row 0 is +Y (top of image), so flip vertically relative to iy (0 = y_min)
+    # MuJoCo PNG hfield row 0 is +Y (top of image), so flip vertically relative to iy (0 = gy_min)
     norm = np.clip((filled - z_min) / elev_span, 0.0, 1.0)
     png_u16 = np.round(norm[::-1, :] * 65535.0).astype(np.uint16)
     hfield_path = out_dir / hfield_filename
@@ -299,8 +389,12 @@ def build_hfield_and_boxes_from_cloud(
 
     cx_center = 0.5 * (x_min + x_max)
     cy_center = 0.5 * (y_min + y_max)
-    ix0 = int(np.clip(round((0.0 - x_min) / span_x * (ncol - 1)), 0, ncol - 1))
-    iy0 = int(np.clip(round((0.0 - y_min) / span_y * (nrow - 1)), 0, nrow - 1))
+    sx, sy, ix0, iy0, spawn_observed = _resolve_spawn_xy(
+        spawn_xy=spawn_xy,
+        gmeta=gmeta,
+        require_observed_ground=require_observed_ground,
+        spawn_obs_radius_m=spawn_obs_radius_m,
+    )
     spawn_ground_z = float(filled[iy0, ix0])
 
     spec: dict[str, Any] = {
@@ -312,8 +406,9 @@ def build_hfield_and_boxes_from_cloud(
         "mujoco_size": [round(0.5 * span_x, 5), round(0.5 * span_y, 5), round(elev_span, 5), 0.15],
         "z_min_m": round(z_min, 5),
         "z_max_m": round(z_max, 5),
-        "spawn_xyz": [0.0, 0.0, round(spawn_ground_z + spawn_height_offset_m, 4)],
-        "spawn_yaw_rad": 0.0,
+        "spawn_xyz": [round(sx, 4), round(sy, 4), round(spawn_ground_z + spawn_height_offset_m, 4)],
+        "spawn_yaw_rad": round(float(spawn_yaw_rad), 6),
+        "spawn_ground_observed": spawn_observed,
         "num_obstacle_boxes": len(boxes),
         "obstacle_boxes": boxes,
         "ground_filter": gmeta["ground_filter"],

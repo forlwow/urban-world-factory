@@ -24,6 +24,12 @@ from wf.core.artifacts import (
     EpisodeMetaContract,
 )
 from wf.core.storage import DataRootManager, write_episode_dir, write_json
+from wf.integrations.deeprobotics_s10.closed_loop import (
+    SPIN_PROFILE,
+    SpinPhase,
+    SpinReverseController,
+)
+from wf.integrations.deeprobotics_s10.contact_audit import CONTACT_CLASSES, ContactAudit
 from wf.integrations.deeprobotics_s10.ext.s10_campus_cfg import (
     GAIT_MODE_CODES,
     POLICY_DT_SEC,
@@ -228,8 +234,13 @@ def _inject_external_hfield_and_boxes(
     """Attach an external point-cloud ``hfield`` + obstacle ``box`` geoms from ``terrain_spec.json``."""
     if scene_dir is None:
         raise ValueError("terrain_preset='external_scene' requires a valid scene_dir.")
-    spec_rel = str(extra.get("terrain_spec_relpath", "terrain_spec.json"))
-    spec_path = (scene_dir / spec_rel).resolve()
+    spec_rel = extra.get("terrain_spec_relpath")
+    if spec_rel:
+        spec_path = (scene_dir / str(spec_rel)).resolve()
+    else:
+        cand_physics = (scene_dir / "physics/terrain_spec.json").resolve()
+        cand_root = (scene_dir / "terrain_spec.json").resolve()
+        spec_path = cand_physics if cand_physics.is_file() else cand_root
     if not spec_path.is_file():
         raise FileNotFoundError(
             f"External scene terrain_spec.json missing at {spec_path}. "
@@ -247,7 +258,7 @@ def _inject_external_hfield_and_boxes(
     ET.SubElement(
         asset,
         "hfield",
-        name="external_terrain",
+        name="external_terrain_hf",
         file=str(hfield_file),
         size=f"{mj_size[0]:.5f} {mj_size[1]:.5f} {mj_size[2]:.5f} {mj_size[3]:.5f}",
     )
@@ -256,19 +267,19 @@ def _inject_external_hfield_and_boxes(
     if wb is None:
         raise ValueError("MJCF root missing <worldbody>")
 
-    # Remove default flat plane so it cannot poke through dipping heightfield regions
+    # Lower default flat plane below hfield so wheels contact only the real terrain
+    z_min = float(spec["z_min_m"])
     for geom in list(wb.findall("geom")):
         if geom.attrib.get("name") == "floor" or geom.attrib.get("type") == "plane":
-            wb.remove(geom)
+            geom.set("pos", f"0 0 {z_min - 2.0:.4f}")
 
     cx, cy = float(spec["center_xy"][0]), float(spec["center_xy"][1])
-    z_min = float(spec["z_min_m"])
     hf_attrs: dict[str, str] = {
-        "name": "external_terrain_geom",
+        "name": "external_terrain_ground",
         "type": "hfield",
-        "hfield": "external_terrain",
+        "hfield": "external_terrain_hf",
         "pos": f"{cx:.5f} {cy:.5f} {z_min:.5f}",
-        "rgba": "0.52 0.50 0.47 1",
+        "rgba": "0.54 0.52 0.48 1",
         "condim": "3",
         "friction": friction_str,
         "group": "0",
@@ -285,7 +296,7 @@ def _inject_external_hfield_and_boxes(
             "type": "box",
             "pos": f"{float(pos[0]):.4f} {float(pos[1]):.4f} {float(pos[2]):.4f}",
             "size": f"{float(size[0]):.4f} {float(size[1]):.4f} {float(size[2]):.4f}",
-            "rgba": "0.46 0.44 0.42 1",
+            "rgba": "0.62 0.58 0.54 1",
             "condim": "3",
             "friction": friction_str,
             "group": "0",
@@ -440,6 +451,25 @@ def _resolve_s10_mjcf_xml(robot_cfg: dict[str, Any]) -> Path:
     )
 
 
+def _apply_friction_to_worldbody_geoms(
+    wb: ET.Element,
+    friction_str: str,
+    *,
+    force_priority: bool,
+) -> int:
+    """Apply friction to all static collidable geoms directly under ``<worldbody>``."""
+    updated = 0
+    for geom in wb.findall("geom"):
+        # Skip visual-only geoms (contype=0 and conaffinity=0)
+        if geom.attrib.get("contype") == "0" and geom.attrib.get("conaffinity") == "0":
+            continue
+        geom.set("friction", friction_str)
+        if force_priority:
+            geom.set("priority", "1")
+        updated += 1
+    return updated
+
+
 def _load_mujoco_s10_model(
     scene_graph: dict[str, Any],
     robot_cfg: dict[str, Any],
@@ -464,7 +494,11 @@ def _load_mujoco_s10_model(
             "mjcf_relpath",
             "third_party/repos/sdk_deploy/src/S10_sdk_deploy/S10_description/s10_mjcf/mjcf/S10_track.xml",
         )
-        track_xml = (REPO_ROOT / track_rel).resolve()
+        track_xml = Path(track_rel).expanduser()
+        if not track_xml.is_absolute():
+            track_xml = (REPO_ROOT / track_rel).resolve()
+        else:
+            track_xml = track_xml.resolve()
         if not track_xml.exists():
             raise FileNotFoundError(
                 f"Official S10_track.xml missing at {track_xml}. "
@@ -476,7 +510,10 @@ def _load_mujoco_s10_model(
         root = tree.getroot()
         for comp in root.findall("compiler"):
             if "meshdir" in comp.attrib:
-                comp.attrib["meshdir"] = str((track_xml.parent.parent / "meshes").resolve()) + "/"
+                mesh_cand = (track_xml.parent.parent / "meshes").resolve()
+                if not mesh_cand.is_dir():
+                    mesh_cand = (track_xml.parent / "meshes").resolve()
+                comp.attrib["meshdir"] = str(mesh_cand) + "/"
         _inject_cameras_and_visual_globals(root, robot_cfg, render_wh)
 
         # Merge scene.xml and track_overlay.xml assets + worldbody geoms cleanly
@@ -500,7 +537,38 @@ def _load_mujoco_s10_model(
                 for elem in src_wb:
                     dst_wb.append(elem)
 
+        dst_wb = root.find("worldbody")
+        if terrain_friction is not None:
+            if dst_wb is None:
+                raise ValueError("mujoco_track XML missing <worldbody> for terrain_friction override")
+            friction_str = f"{resolved_friction:.3f} 0.01 0.01"
+            updated_count = _apply_friction_to_worldbody_geoms(
+                dst_wb, friction_str, force_priority=True
+            )
+            if updated_count == 0:
+                raise ValueError(
+                    "terrain_friction override requested for mujoco_track, "
+                    "but no static collidable worldbody geoms were found"
+                )
+
         model = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
+        static_gids = [
+            gid
+            for gid in range(model.ngeom)
+            if int(model.geom_bodyid[gid]) == 0
+            and (int(model.geom_contype[gid]) != 0 or int(model.geom_conaffinity[gid]) != 0)
+        ]
+        if terrain_friction is not None:
+            if not static_gids or not all(
+                math.isclose(float(model.geom_friction[gid, 0]), resolved_friction, abs_tol=1e-3)
+                for gid in static_gids
+            ):
+                raise RuntimeError(
+                    f"Failed to apply terrain_friction={resolved_friction} to mujoco_track model geoms"
+                )
+        elif static_gids:
+            resolved_friction = float(model.geom_friction[static_gids[0], 0])
+
         return model, preset, (0.0, -2.5, S10_NOMINAL_SPAWN_Z_M), math.pi / 2.0, resolved_friction
 
     # Standard procedural or external_scene MuJoCo build using official S10.xml
@@ -704,6 +772,7 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
     renderer = None
     scene_opt_tp = None
     scene_opt_ego = None
+    scene_opt_fg = None
     if plan.enable_cameras:
         try:
             renderer = mujoco.Renderer(model, height=plan.render_wh[1], width=plan.render_wh[0])
@@ -719,9 +788,37 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
             scene_opt_ego = mujoco.MjvOption()
             scene_opt_ego.geomgroup[:] = 0
             scene_opt_ego.geomgroup[0] = 1  # terrain / obstacles / landmarks (skip self 350k-tri STL)
+
+            scene_opt_fg = mujoco.MjvOption()
+            scene_opt_fg.geomgroup[:] = 0
+            scene_opt_fg.geomgroup[2] = 1  # robot-only foreground pass for 2DGS/3DGS Z-buffer compositing
         except Exception as exc:
             print(f"[WARN] Offscreen MuJoCo Renderer unavailable ({exc}); exporting telemetry only.")
             renderer = None
+
+    # Precompute camera IDs & pinhole intrinsics for same-pose 2DGS/3DGS compositing
+    cam_names = ("front", "back", "left", "right")
+    tracked_cams = ("third_person", *(f"cam_{c}" for c in cam_names))
+    cam_ids = {
+        cname: int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, cname))
+        for cname in tracked_cams
+    }
+    w_px, h_px = plan.render_wh
+    cam_intrinsics: dict[str, dict[str, float]] = {}
+    for cname, cid in cam_ids.items():
+        if cid >= 0:
+            fovy_deg = float(model.cam_fovy[cid])
+            fy = 0.5 * h_px / max(math.tan(math.radians(fovy_deg) * 0.5), 1e-6)
+            cam_intrinsics[cname] = {
+                "width": float(w_px),
+                "height": float(h_px),
+                "fx": round(fy, 4),
+                "fy": round(fy, 4),
+                "cx": round(0.5 * w_px, 4),
+                "cy": round(0.5 * h_px, 4),
+                "fovy_deg": round(fovy_deg, 4),
+            }
+    gl_to_cv = np.diag([1.0, -1.0, -1.0])
 
     policy_hz = 1.0 / POLICY_DT_SEC  # 50 Hz
     record_stride = max(1, int(round(policy_hz / max(plan.record_fps, 1.0))))
@@ -738,9 +835,13 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
         subbucket="sim_raw",
     )
     out_dir.mkdir(parents=True, exist_ok=True)
+    diag_report_dir = (
+        Path(req["run_dir"]) / "report" / "diagnostics"
+        if req.get("run_dir")
+        else out_dir / "diagnostics"
+    )
 
     episode_ids: list[str] = []
-    cam_names = ("front", "back", "left", "right")
     try:
         for ep_idx in range(plan.num_episodes):
             profile = plan.command_profiles[ep_idx % len(plan.command_profiles)]
@@ -778,6 +879,7 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                 *,
                 diag_sink: dict[str, Any] | None,
                 prev_wheel_tau: np.ndarray | None,
+                audit: ContactAudit | None = None,
             ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
                 rot_w, _ = _quat_wxyz_to_rotmat_and_yaw(data.qpos[3:7])
                 base_omega_b = data.qvel[3:6].astype(np.float32)
@@ -838,6 +940,8 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                         if w_vmax > diag_sink["max_abs_wheel_vel_radps"]:
                             diag_sink["max_abs_wheel_vel_radps"] = w_vmax
                     mujoco.mj_step(model, data)
+                    if audit is not None:
+                        audit.observe(data)
 
                 return act_policy, tau_last, w_tau_prev
 
@@ -846,9 +950,22 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
             zero_cmd = np.zeros(3, dtype=np.float32)
             for _ in range(settle_steps):
                 last_action, _, _ = _step_policy_once(
-                    zero_cmd, last_action, diag_sink=None, prev_wheel_tau=None
+                    zero_cmd, last_action, diag_sink=None, prev_wheel_tau=None, audit=None
                 )
             data.time = 0.0
+
+            spin = (
+                SpinReverseController(spawn_yaw, plan.spin_timeout_s)
+                if plan.closed_loop_spin and profile == SPIN_PROFILE
+                else None
+            )
+            contact_audit = (
+                ContactAudit(model, base_body_id, wheel_body_ids)
+                if plan.contact_diagnostics
+                else None
+            )
+            spin_phases: list[int] = []
+            spin_angles: list[float] = []
 
             slew_limiter = CommandSlewLimiter(
                 max_lin_accel_mps2=plan.cmd_max_lin_accel_mps2,
@@ -875,18 +992,22 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
             imu_list: list[np.ndarray] = []
             cmd_list: list[np.ndarray] = []
             depth_list: list[np.ndarray] = []
-            tp_depth_list: list[np.ndarray] = []
-            tp_c2w_list: list[np.ndarray] = []
+            fg_depth_tp_list: list[np.ndarray] = []
             lidar_f_list: list[np.ndarray] = []
             lidar_b_list: list[np.ndarray] = []
-            cam_frames: dict[str, list[np.ndarray]] = {c: [] for c in (*cam_names, "third_person")}
+            cam_c2w_lists: dict[str, list[np.ndarray]] = {cname: [] for cname in tracked_cams}
+            cam_frames: dict[str, list[np.ndarray]] = {
+                c: [] for c in (*cam_names, "third_person", "third_person_fg")
+            }
 
             prev_wheel_tau: np.ndarray | None = None
             for p_step in range(num_policy_steps):
                 t_sec = p_step * POLICY_DT_SEC
                 target_cmd = sample_command_at_time(profile, t_sec)
-                if plan.heading_hold_kp > 0.0 and abs(float(target_cmd[2])) < 1e-4:
-                    _, yaw_now = _quat_wxyz_to_rotmat_and_yaw(data.qpos[3:7])
+                _, yaw_now = _quat_wxyz_to_rotmat_and_yaw(data.qpos[3:7])
+                if spin is not None:
+                    target_cmd = spin.step(t_sec, yaw_now, plan.heading_hold_kp)
+                elif plan.heading_hold_kp > 0.0 and abs(float(target_cmd[2])) < 1e-4:
                     target_cmd[2] = compute_heading_hold_wz(
                         target_yaw=spawn_yaw,
                         current_yaw=yaw_now,
@@ -901,10 +1022,13 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                     last_action,
                     diag_sink=diag,
                     prev_wheel_tau=prev_wheel_tau,
+                    audit=contact_audit,
                 )
 
                 if p_step % record_stride == 0:
                     rot_rec, _ = _quat_wxyz_to_rotmat_and_yaw(data.qpos[3:7])
+                    if contact_audit is not None:
+                        contact_audit.record(data, len(ts_list))
                     ts_list.append(float(data.time))
                     base_pose_list.append(data.qpos[0:7].astype(np.float32).copy())
                     lin_vel_b = (rot_rec.T @ data.qvel[0:3].astype(np.float32)).astype(np.float32)
@@ -918,6 +1042,9 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                     gyr_b = data.sensordata[gyro_adr : gyro_adr + 3].astype(np.float32)
                     imu_list.append(np.concatenate([acc_b, gyr_b]))
                     cmd_list.append(cmd.copy())
+                    if spin is not None:
+                        spin_phases.append(int(spin.phase))
+                        spin_angles.append(float(math.degrees(spin.turn_yaw_rad)))
 
                     if tp_cam_id >= 0:
                         target_xyz = (
@@ -926,12 +1053,17 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                             else data.qpos[0:3]
                         )
                         model.cam_pos[tp_cam_id] = cam_smoother.update(target_xyz, record_dt_s)
-                        mujoco.mj_camlight(model, data)
-                        if plan.export_fg_depth:
+                    mujoco.mj_camlight(model, data)
+
+                    if plan.export_fg_depth:
+                        for cname, cid in cam_ids.items():
+                            if cid < 0:
+                                continue
                             c2w = np.eye(4, dtype=np.float32)
-                            c2w[:3, :3] = data.cam_xmat[tp_cam_id].reshape(3, 3).astype(np.float32)
-                            c2w[:3, 3] = data.cam_xpos[tp_cam_id].astype(np.float32)
-                            tp_c2w_list.append(c2w)
+                            r_mj = data.cam_xmat[cid].reshape(3, 3)
+                            c2w[:3, :3] = (r_mj @ gl_to_cv).astype(np.float32)
+                            c2w[:3, 3] = data.cam_xpos[cid].astype(np.float32)
+                            cam_c2w_lists[cname].append(c2w)
 
                     if plan.enable_lidars:
                         lidar_f_list.append(
@@ -959,13 +1091,20 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                         renderer.enable_depth_rendering()
                         renderer.update_scene(data, camera="cam_front", scene_option=scene_opt_ego)
                         d_img = np.clip(renderer.render(), 0.0, 50.0).astype(np.float16)
-                        depth_list.append(d_img)
-                        if plan.export_fg_depth:
-                            renderer.update_scene(data, camera="third_person", scene_option=scene_opt_tp)
-                            tp_d = np.clip(renderer.render(), 0.0, 50.0).astype(np.float16)
-                            tp_depth_list.append(tp_d)
                         renderer.disable_depth_rendering()
+                        depth_list.append(d_img)
 
+                        if plan.export_fg_depth and scene_opt_fg is not None:
+                            renderer.update_scene(data, camera="third_person", scene_option=scene_opt_fg)
+                            cam_frames["third_person_fg"].append(renderer.render().copy())
+                            renderer.enable_depth_rendering()
+                            renderer.update_scene(data, camera="third_person", scene_option=scene_opt_fg)
+                            d_fg = np.clip(renderer.render(), 0.0, 50.0).astype(np.float16)
+                            renderer.disable_depth_rendering()
+                            fg_depth_tp_list.append(d_fg)
+
+            if contact_audit is not None:
+                contact_audit.record(data, None)
             num_recorded = len(ts_list)
             base_pose_arr = np.asarray(base_pose_list, dtype=np.float32)
             diag["base_z_std_m"] = round(float(np.std(base_pose_arr[:, 2])), 6) if num_recorded else 0.0
@@ -986,15 +1125,23 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                 "robot/action_cmd": np.asarray(cmd_list, dtype=np.float32),
                 "world/dynamic_actors": np.zeros((num_recorded, 0, 8), dtype=np.float32),
             }
+            if contact_audit is not None:
+                telemetry.update(contact_audit.telemetry())
+            if spin is not None:
+                telemetry["robot/spin_phase"] = np.asarray(spin_phases, dtype=np.uint8)
+                telemetry["robot/spin_accumulated_deg"] = np.asarray(spin_angles, dtype=np.float32)
             if depth_list:
                 telemetry["sensors/depth_front"] = np.asarray(depth_list, dtype=np.float16)
-            if tp_depth_list:
-                telemetry["sensors/depth_third_person"] = np.asarray(tp_depth_list, dtype=np.float16)
-            if tp_c2w_list:
-                telemetry["cameras/third_person_c2w"] = np.asarray(tp_c2w_list, dtype=np.float32)
+            if fg_depth_tp_list:
+                telemetry["sensors/fg_depth_third_person"] = np.asarray(
+                    fg_depth_tp_list, dtype=np.float16
+                )
             if lidar_f_list:
                 telemetry["sensors/lidar_front"] = np.asarray(lidar_f_list, dtype=np.float32)
                 telemetry["sensors/lidar_back"] = np.asarray(lidar_b_list, dtype=np.float32)
+            for cname, poses in cam_c2w_lists.items():
+                if poses:
+                    telemetry[f"cameras/{cname}_c2w"] = np.asarray(poses, dtype=np.float32)
 
             meta = EpisodeMetaContract(
                 episode_id=ep_id,
@@ -1011,11 +1158,74 @@ def _run_mujoco_rollout(req: dict[str, Any]) -> None:
                     "resolved_gait_policy": resolved_gait,
                     "policy_onnx": str(onnx_path.name),
                     "cameras_rendered": renderer is not None,
+                    "export_fg_depth": plan.export_fg_depth,
+                    "camera_intrinsics": cam_intrinsics,
                     "render_wh": list(plan.render_wh),
                     "physics_diagnostics": diag,
+                    **(
+                        {"contact_classes": list(CONTACT_CLASSES)}
+                        if contact_audit is not None
+                        else {}
+                    ),
+                    **(
+                        {
+                            "spin_phases": {phase.name.lower(): int(phase) for phase in SpinPhase},
+                            "spin_completed": spin.phase is SpinPhase.DONE,
+                            "spin_final_phase": spin.phase.name.lower(),
+                            "spin_measured_deg": (
+                                math.degrees(spin.full_turn_measured_rad)
+                                if spin.full_turn_measured_rad is not None
+                                else None
+                            ),
+                            "reverse_entry_heading_error_deg": (
+                                math.degrees(spin.reverse_entry_error_rad)
+                                if spin.reverse_entry_error_rad is not None
+                                else None
+                            ),
+                        }
+                        if spin is not None
+                        else {}
+                    ),
                 },
             )
             ep_dir = write_episode_dir(out_dir / ep_id, meta, telemetry)
+            if contact_audit is not None:
+                clearance_valid = telemetry["robot/base_ground_clearance_valid"]
+                clearances = telemetry["robot/base_ground_clearance_m"][clearance_valid]
+                write_json(
+                    diag_report_dir / f"{ep_id}_contacts.json",
+                    {
+                        "classes": list(CONTACT_CLASSES),
+                        "events": contact_audit.events,
+                        "contact_frames": np.count_nonzero(
+                            telemetry["robot/contact_counts"], axis=0
+                        ).tolist(),
+                        "base_ground_clearance_coverage": float(clearance_valid.mean()),
+                        "min_base_ground_clearance_m": (
+                            float(clearances.min()) if clearances.size else None
+                        ),
+                    },
+                )
+            if spin is not None:
+                phase_transitions = [
+                    {"time_s": t, "phase": SpinPhase(phase).name.lower(), "turn_deg": angle}
+                    for i, (t, phase, angle) in enumerate(
+                        zip(ts_list, spin_phases, spin_angles, strict=True)
+                    )
+                    if i == 0 or spin_phases[i - 1] != phase
+                ]
+                write_json(
+                    diag_report_dir / f"{ep_id}_motion.json",
+                    {
+                        "completed": meta.extra["spin_completed"],
+                        "final_phase": meta.extra["spin_final_phase"],
+                        "measured_turn_deg": meta.extra["spin_measured_deg"],
+                        "reverse_entry_heading_error_deg": meta.extra[
+                            "reverse_entry_heading_error_deg"
+                        ],
+                        "phase_transitions": phase_transitions,
+                    },
+                )
             for cname, frames in cam_frames.items():
                 if frames:
                     fname = f"cam_{cname}.mp4" if cname in cam_names else f"{cname}.mp4"
@@ -1067,6 +1277,8 @@ def _run_isaac_rollout(req: dict[str, Any]) -> None:
     """Execute ``deeprobotics_s10.isaac_rollout`` on single RTX 4090 via Isaac Lab 2.3.2."""
     params = req.get("params", {})
     plan = S10RolloutPlan.from_params(params)
+    if plan.closed_loop_spin or plan.contact_diagnostics:
+        raise ValueError("Closed-loop courtyard spin and contact diagnostics require MuJoCo")
 
     try:
         from isaaclab.app import AppLauncher

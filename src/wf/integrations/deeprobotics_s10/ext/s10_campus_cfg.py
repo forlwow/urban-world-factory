@@ -299,6 +299,21 @@ DEFAULT_COMMAND_PROFILES: dict[str, list[CommandSegment]] = {
         CommandSegment(1.0, 0.0, 0.0, 0.0),
         CommandSegment(2.4, 0.9, 0.0, 0.2),
     ],
+    "courtyard_cruise_turn_stop": [
+        CommandSegment(0.4, 0.0, 0.0, 0.0),
+        CommandSegment(3.0, 0.85, 0.0, 0.0),
+        CommandSegment(2.0, 0.65, 0.0, 0.30),
+        CommandSegment(1.6, 0.0, 0.0, 0.0),
+    ],
+    "courtyard_forward_spin360_reverse": [
+        CommandSegment(0.5, 0.0, 0.0, 0.0),
+        CommandSegment(4.5, 0.85, 0.0, 0.0),
+        CommandSegment(0.5, 0.0, 0.0, 0.0),
+        CommandSegment(8.5, 0.0, 0.0, 0.80),
+        CommandSegment(1.0, 0.0, 0.0, 0.0),
+        CommandSegment(4.5, -0.65, 0.0, 0.0),
+        CommandSegment(0.5, 0.0, 0.0, 0.0),
+    ],
     "courtyard_arc_turn": [
         CommandSegment(0.4, 0.0, 0.0, 0.0),
         CommandSegment(2.6, 0.25, 0.0, 0.8),
@@ -450,6 +465,9 @@ class S10RolloutPlan:
     )
     heading_hold_kp: float = 0.0  # >0 keeps straight heading on stairs/track tests
     heading_hold_deadband_deg: float = 2.0
+    closed_loop_spin: bool = False
+    spin_timeout_s: float = 15.0
+    contact_diagnostics: bool = False
     mujoco_dt_sec: float = MUJOCO_SIM_DT_SEC
     wheel_armature: float = S10_WHEEL_ARMATURE
     settle_duration_s: float = 0.4
@@ -457,10 +475,12 @@ class S10RolloutPlan:
     cmd_max_ang_accel_radps2: float = 2.5
     terrain_friction: float | None = None
     camera_z_smooth_tau_s: float = 0.25
-    export_fg_depth: bool = False
+    export_fg_depth: bool = False  # Export robot-only RGB/depth & 5-cam OpenCV poses for compositing
     seed: int = 42
 
     def __post_init__(self) -> None:
+        if not (math.isfinite(self.spin_timeout_s) and self.spin_timeout_s > 0.0):
+            raise ValueError("spin_timeout_s must be positive and finite")
         if not (math.isfinite(self.mujoco_dt_sec) and 0.0 < self.mujoco_dt_sec <= POLICY_DT_SEC + 1e-12):
             raise ValueError(
                 f"mujoco_dt_sec must be finite and in (0, {POLICY_DT_SEC}], got {self.mujoco_dt_sec}"
@@ -521,6 +541,9 @@ class S10RolloutPlan:
             command_profiles=[str(p) for p in profiles],
             heading_hold_kp=float(params.get("heading_hold_kp", 0.0)),
             heading_hold_deadband_deg=float(params.get("heading_hold_deadband_deg", 2.0)),
+            closed_loop_spin=bool(params.get("closed_loop_spin", False)),
+            spin_timeout_s=float(params.get("spin_timeout_s", 15.0)),
+            contact_diagnostics=bool(params.get("contact_diagnostics", False)),
             mujoco_dt_sec=float(params.get("mujoco_dt_sec", MUJOCO_SIM_DT_SEC)),
             wheel_armature=float(params.get("wheel_armature", S10_WHEEL_ARMATURE)),
             settle_duration_s=float(params.get("settle_duration_s", 0.4)),
