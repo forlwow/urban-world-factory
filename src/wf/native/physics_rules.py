@@ -43,6 +43,9 @@ def verify_episode_physics(
     max_tilt_deg: float = 45.0,
     min_base_z_m: float = 0.08,
     max_speed_mps: float = 8.5,
+    *,
+    motion_completed: bool | None = None,
+    contact_classes: list[str] | None = None,
 ) -> EpisodeQAReport:
     """Run deterministic L4a physics hard rules on a single S10 episode."""
     violations: list[dict[str, Any]] = []
@@ -107,6 +110,28 @@ def verify_episode_physics(
             }
         )
 
+    diagnostics: dict[str, float] = {}
+    if motion_completed is not None:
+        diagnostics["motion_completed"] = float(motion_completed)
+        if not motion_completed:
+            violations.append({"rule": "command_profile_incomplete"})
+    if "robot/contact_counts" in telemetry and contact_classes is not None:
+        for name, counts in zip(contact_classes, telemetry["robot/contact_counts"].T, strict=True):
+            diagnostics[f"{name}_contact_frames"] = float(np.count_nonzero(counts))
+    if "robot/base_ground_clearance_valid" in telemetry:
+        valid = telemetry["robot/base_ground_clearance_valid"].astype(bool)
+        clearances = telemetry["robot/base_ground_clearance_m"][valid]
+        diagnostics["base_ground_clearance_coverage"] = float(valid.mean())
+        if clearances.size:
+            local_min = float(clearances.min())
+            diagnostics["min_base_ground_clearance_m"] = round(local_min, 4)
+            if local_min < min_base_z_m:
+                violations.append({
+                    "rule": "base_ground_clearance",
+                    "min_clearance_m": round(local_min, 4),
+                    "threshold_m": min_base_z_m,
+                })
+
     passed = len(violations) == 0
     # Simple conservative initial weight before WIMLE calibration
     weight = 1.0 if passed else 0.0
@@ -121,6 +146,7 @@ def verify_episode_physics(
             "max_tilt_deg": round(max_tilt, 3),
             "min_base_z_m": round(min_z, 4),
             "max_implied_speed_mps": round(max_implied_speed, 3),
+            **diagnostics,
         },
         wimle_weight=weight,
         overall_passed=passed,
@@ -200,6 +226,8 @@ class PhysicsRulesVerifyOp(BaseOperator):
                 max_tilt_deg=max_tilt_deg,
                 min_base_z_m=min_base_z_m,
                 max_speed_mps=max_speed_mps,
+                motion_completed=meta.extra.get("spin_completed"),
+                contact_classes=meta.extra.get("contact_classes"),
             )
             write_episode_qa(ep_dir, qa)
             reports.append(qa)

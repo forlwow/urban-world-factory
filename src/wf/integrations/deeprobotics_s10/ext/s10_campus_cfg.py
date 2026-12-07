@@ -35,8 +35,20 @@ import yaml
 
 POLICY_OBS_DIM = 57
 POLICY_ACTION_DIM = 16
-SIM_DT_SEC = 0.005  # 200 Hz physics
+SIM_DT_SEC = 0.005  # 200 Hz Isaac Lab physics
 POLICY_DECIMATION = 4  # 50 Hz RL policy rate
+POLICY_DT_SEC = 0.02  # 50 Hz RL policy period (SIM_DT_SEC * POLICY_DECIMATION)
+
+# Verified MuJoCo physics defaults:
+# - MUJOCO_SIM_DT_SEC = 0.001 s matches DeepRoboticsLab/sdk_deploy mujoco_simulation_ros2.py (L42)
+#   and avoids explicit-Euler wheel PD divergence (kd*dt/I_wheel = 0.40 << 2.0) and solref violation.
+# - S10_WHEEL_ARMATURE = 0.0005 matches DeepRoboticsLab/rl_training DEEPROBOTICS_S10_CFG (L376).
+MUJOCO_SIM_DT_SEC = 0.001  # 1000 Hz MuJoCo physics & PD loop
+MUJOCO_POLICY_DECIMATION = 20  # 20 substeps per 50 Hz policy step
+S10_WHEEL_ARMATURE = 0.0005  # kg*m^2 rotor reflected inertia on wheel joints
+S10_NOMINAL_SPAWN_Z_M = 0.425  # measured steady-state standing base height (~0.422 m)
+S10_DEFAULT_GROUND_FRICTION = 1.0
+S10_DEFAULT_STAIR_FRICTION = 1.45  # climbs 8 cm & 10 cm vertical stairs with margin at dt=0.001 s
 
 # Joint order inside S10.xml (MJCF) & sdk_deploy hardware interface
 ROBOT_JOINT_ORDER: tuple[str, ...] = (
@@ -287,6 +299,27 @@ DEFAULT_COMMAND_PROFILES: dict[str, list[CommandSegment]] = {
         CommandSegment(1.0, 0.0, 0.0, 0.0),
         CommandSegment(2.4, 0.9, 0.0, 0.2),
     ],
+    "courtyard_cruise_turn_stop": [
+        CommandSegment(0.4, 0.0, 0.0, 0.0),
+        CommandSegment(3.0, 0.85, 0.0, 0.0),
+        CommandSegment(2.0, 0.65, 0.0, 0.30),
+        CommandSegment(1.6, 0.0, 0.0, 0.0),
+    ],
+    "courtyard_forward_spin360_reverse": [
+        CommandSegment(0.5, 0.0, 0.0, 0.0),
+        CommandSegment(4.5, 0.85, 0.0, 0.0),
+        CommandSegment(0.5, 0.0, 0.0, 0.0),
+        CommandSegment(8.5, 0.0, 0.0, 0.80),
+        CommandSegment(1.0, 0.0, 0.0, 0.0),
+        CommandSegment(4.5, -0.65, 0.0, 0.0),
+        CommandSegment(0.5, 0.0, 0.0, 0.0),
+    ],
+    "courtyard_arc_turn": [
+        CommandSegment(0.4, 0.0, 0.0, 0.0),
+        CommandSegment(2.6, 0.25, 0.0, 0.8),
+        CommandSegment(2.6, 0.25, 0.0, -0.8),
+        CommandSegment(0.4, 0.0, 0.0, 0.0),
+    ],
 }
 
 
@@ -300,6 +333,104 @@ def sample_command_at_time(profile_name: str, t_sec: float) -> np.ndarray:
             return np.array([seg.vx, seg.vy, seg.wz], dtype=np.float32)
     last = segments[-1]
     return np.array([last.vx, last.vy, last.wz], dtype=np.float32)
+
+
+class CommandSlewLimiter:
+    """Rate-limit body velocity commands ``(vx, vy, wz)`` to avoid discontinuous torque shocks."""
+
+    def __init__(
+        self,
+        max_lin_accel_mps2: float = 2.5,
+        max_ang_accel_radps2: float = 2.5,
+    ) -> None:
+        self.max_lin_accel = float(max(0.0, max_lin_accel_mps2))
+        self.max_ang_accel = float(max(0.0, max_ang_accel_radps2))
+        self._state = np.zeros(3, dtype=np.float32)
+        self._initialized = False
+
+    def reset(self, initial_cmd: np.ndarray | None = None) -> None:
+        if initial_cmd is None:
+            self._state = np.zeros(3, dtype=np.float32)
+            self._initialized = False
+        else:
+            self._state = np.asarray(initial_cmd, dtype=np.float32).reshape(3).copy()
+            self._initialized = True
+
+    def step(self, target_cmd: np.ndarray, dt_s: float) -> np.ndarray:
+        tgt = np.asarray(target_cmd, dtype=np.float32).reshape(3)
+        dt = max(float(dt_s), 0.0)
+        if not self._initialized:
+            self._state = np.zeros(3, dtype=np.float32)
+            self._initialized = True
+        if dt <= 0.0:
+            self._state = tgt.copy()
+            return self._state.copy()
+
+        out = self._state.copy()
+        if self.max_lin_accel > 0.0:
+            max_dv = self.max_lin_accel * dt
+            for idx in (0, 1):
+                delta = float(tgt[idx] - out[idx])
+                out[idx] = float(out[idx] + np.clip(delta, -max_dv, max_dv))
+        else:
+            out[0] = tgt[0]
+            out[1] = tgt[1]
+
+        if self.max_ang_accel > 0.0:
+            max_dw = self.max_ang_accel * dt
+            delta_w = float(tgt[2] - out[2])
+            out[2] = float(out[2] + np.clip(delta_w, -max_dw, max_dw))
+        else:
+            out[2] = tgt[2]
+
+        self._state = out
+        return out.copy()
+
+
+class ThirdPersonCameraSmoother:
+    """Track target XY while exponentially low-pass filtering camera Z to remove vertical jitter."""
+
+    def __init__(
+        self,
+        offset_xyz: tuple[float, float, float] = (-2.0, -1.5, 1.15),
+        z_tau_s: float = 0.25,
+    ) -> None:
+        self.offset = np.asarray(offset_xyz, dtype=np.float64).reshape(3)
+        self.z_tau_s = float(max(0.0, z_tau_s))
+        self._smooth_z: float | None = None
+
+    def reset(self, target_z: float | None = None) -> None:
+        self._smooth_z = None if target_z is None else float(target_z)
+
+    def update(self, target_xyz: np.ndarray | tuple[float, float, float], dt_s: float) -> np.ndarray:
+        tgt = np.asarray(target_xyz, dtype=np.float64).reshape(3)
+        if self._smooth_z is None or self.z_tau_s <= 0.0 or dt_s <= 0.0:
+            self._smooth_z = float(tgt[2])
+        else:
+            alpha = 1.0 - math.exp(-float(dt_s) / self.z_tau_s)
+            self._smooth_z = self._smooth_z + alpha * (float(tgt[2]) - self._smooth_z)
+        return np.array(
+            [tgt[0] + self.offset[0], tgt[1] + self.offset[1], self._smooth_z + self.offset[2]],
+            dtype=np.float64,
+        )
+
+
+def compute_heading_hold_wz(
+    target_yaw: float,
+    current_yaw: float,
+    kp: float,
+    deadband_deg: float = 2.0,
+    max_wz: float = 0.8,
+) -> float:
+    """Proportional heading-hold angular velocity with a continuous deadband."""
+    if kp <= 0.0:
+        return 0.0
+    yaw_err = math.atan2(math.sin(target_yaw - current_yaw), math.cos(target_yaw - current_yaw))
+    deadband_rad = math.radians(max(0.0, float(deadband_deg)))
+    if abs(yaw_err) <= deadband_rad:
+        return 0.0
+    eff_err = math.copysign(abs(yaw_err) - deadband_rad, yaw_err)
+    return float(np.clip(kp * eff_err, -abs(max_wz), abs(max_wz)))
 
 
 SUPPORTED_GAIT_MODES: tuple[str, ...] = ("basic", "stair")
@@ -333,7 +464,52 @@ class S10RolloutPlan:
         default_factory=lambda: ["stairs_climb", "s_curve_avoid", "lateral_and_spin", "stop_and_go"]
     )
     heading_hold_kp: float = 0.0  # >0 keeps straight heading on stairs/track tests
+    heading_hold_deadband_deg: float = 2.0
+    closed_loop_spin: bool = False
+    spin_timeout_s: float = 15.0
+    contact_diagnostics: bool = False
+    mujoco_dt_sec: float = MUJOCO_SIM_DT_SEC
+    wheel_armature: float = S10_WHEEL_ARMATURE
+    settle_duration_s: float = 0.4
+    cmd_max_lin_accel_mps2: float = 2.5
+    cmd_max_ang_accel_radps2: float = 2.5
+    terrain_friction: float | None = None
+    camera_z_smooth_tau_s: float = 0.25
+    export_fg_depth: bool = False  # Export robot-only RGB/depth & 5-cam OpenCV poses for compositing
     seed: int = 42
+
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.spin_timeout_s) and self.spin_timeout_s > 0.0):
+            raise ValueError("spin_timeout_s must be positive and finite")
+        if not (math.isfinite(self.mujoco_dt_sec) and 0.0 < self.mujoco_dt_sec <= POLICY_DT_SEC + 1e-12):
+            raise ValueError(
+                f"mujoco_dt_sec must be finite and in (0, {POLICY_DT_SEC}], got {self.mujoco_dt_sec}"
+            )
+        ratio = POLICY_DT_SEC / self.mujoco_dt_sec
+        if abs(ratio - round(ratio)) > 1e-6 or round(ratio) < 1:
+            raise ValueError(
+                f"mujoco_dt_sec={self.mujoco_dt_sec} must evenly divide POLICY_DT_SEC={POLICY_DT_SEC}"
+            )
+        for field_name in (
+            "wheel_armature",
+            "settle_duration_s",
+            "heading_hold_deadband_deg",
+            "cmd_max_lin_accel_mps2",
+            "cmd_max_ang_accel_radps2",
+            "camera_z_smooth_tau_s",
+        ):
+            val = float(getattr(self, field_name))
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"{field_name} must be finite and >= 0, got {val}")
+        if self.terrain_friction is not None:
+            if not math.isfinite(self.terrain_friction) or self.terrain_friction <= 0.0:
+                raise ValueError(
+                    f"terrain_friction must be finite and > 0, got {self.terrain_friction}"
+                )
+
+    @property
+    def mujoco_decimation(self) -> int:
+        return max(1, int(round(POLICY_DT_SEC / self.mujoco_dt_sec)))
 
     @classmethod
     def from_params(cls, params: dict[str, Any]) -> S10RolloutPlan:
@@ -346,6 +522,7 @@ class S10RolloutPlan:
             "command_profiles",
             ["stairs_climb", "s_curve_avoid", "lateral_and_spin", "stop_and_go"],
         )
+        raw_friction = params.get("terrain_friction")
         return cls(
             num_episodes=int(params.get("num_episodes", 4)),
             episode_duration_s=float(params.get("episode_duration_s", 5.0)),
@@ -363,6 +540,18 @@ class S10RolloutPlan:
             strict_gait_policy=bool(params.get("strict_gait_policy", False)),
             command_profiles=[str(p) for p in profiles],
             heading_hold_kp=float(params.get("heading_hold_kp", 0.0)),
+            heading_hold_deadband_deg=float(params.get("heading_hold_deadband_deg", 2.0)),
+            closed_loop_spin=bool(params.get("closed_loop_spin", False)),
+            spin_timeout_s=float(params.get("spin_timeout_s", 15.0)),
+            contact_diagnostics=bool(params.get("contact_diagnostics", False)),
+            mujoco_dt_sec=float(params.get("mujoco_dt_sec", MUJOCO_SIM_DT_SEC)),
+            wheel_armature=float(params.get("wheel_armature", S10_WHEEL_ARMATURE)),
+            settle_duration_s=float(params.get("settle_duration_s", 0.4)),
+            cmd_max_lin_accel_mps2=float(params.get("cmd_max_lin_accel_mps2", 2.5)),
+            cmd_max_ang_accel_radps2=float(params.get("cmd_max_ang_accel_radps2", 2.5)),
+            terrain_friction=None if raw_friction is None else float(raw_friction),
+            camera_z_smooth_tau_s=float(params.get("camera_z_smooth_tau_s", 0.25)),
+            export_fg_depth=bool(params.get("export_fg_depth", False)),
             seed=int(params.get("seed", 42)),
         )
 
