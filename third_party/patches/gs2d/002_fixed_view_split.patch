@@ -1,0 +1,34 @@
+diff --git a/scene/dataset_readers.py b/scene/dataset_readers.py
+--- a/scene/dataset_readers.py
++++ b/scene/dataset_readers.py
+@@ -145,14 +145,27 @@
+     cam_infos_unsorted = readColmapCameras(cam_extrinsics=cam_extrinsics, cam_intrinsics=cam_intrinsics, images_folder=os.path.join(path, reading_dir))
+     cam_infos = sorted(cam_infos_unsorted.copy(), key = lambda x : x.image_name)
+ 
+-    if eval:
++    split_path = os.path.join(path, "view_split.json")
++    if eval and os.path.isfile(split_path):
++        with open(split_path, encoding="utf-8") as split_file:
++            split = json.load(split_file)
++        holdout, baseline = set(split["holdout"]), set(split["baseline"])
++        names = {cam.image_name for cam in cam_infos}
++        if not holdout or not holdout < baseline or not baseline <= names:
++            raise ValueError("view_split.json does not match the COLMAP image names")
++        train_cam_infos = [cam for cam in cam_infos if cam.image_name not in holdout]
++        test_cam_infos = [cam for cam in cam_infos if cam.image_name in holdout]
++        normalization_cameras = [cam for cam in train_cam_infos if cam.image_name in baseline]
++    elif eval:
+         train_cam_infos = [c for idx, c in enumerate(cam_infos) if idx % llffhold != 0]
+         test_cam_infos = [c for idx, c in enumerate(cam_infos) if idx % llffhold == 0]
++        normalization_cameras = train_cam_infos
+     else:
+         train_cam_infos = cam_infos
+         test_cam_infos = []
+-
+-    nerf_normalization = getNerfppNorm(train_cam_infos)
++        normalization_cameras = train_cam_infos
++
++    nerf_normalization = getNerfppNorm(normalization_cameras)
+ 
+     ply_path = os.path.join(path, "sparse/0/points3D.ply")
+     bin_path = os.path.join(path, "sparse/0/points3D.bin")

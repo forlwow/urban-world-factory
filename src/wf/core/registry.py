@@ -82,6 +82,14 @@ class SubprocessIntegrationOperator(BaseOperator):
     """
 
     worker_module: str = ""
+    _DEFAULT_CONDA_ENV_MAP: dict[str, str] = {
+        "gs2d": "gs2d",
+        "deeprobotics_s10": "isaac_s10",
+        "pgsr": "pgsr",
+        "nvidia_fixer": "fixer",
+        "qwen_vl": "qwen_vl",
+        "omnire": "omnire",
+    }
 
     def resolve_python_executable(self, env_name: str) -> list[str]:
         """Resolve how to invoke Python for ``env_name``.
@@ -89,12 +97,36 @@ class SubprocessIntegrationOperator(BaseOperator):
         Lookup order:
         1. ``WF_ENV_CMD_<ENV_NAME>`` (e.g. ``conda run -n gs2d python`` or
            ``docker run --rm --gpus ...``), split on spaces.
-        2. Fallback to current ``sys.executable`` (useful for CPU stub/test mode).
+        2. Auto-discovered local conda env Python binary (e.g. ``miniconda3/envs/gs2d/bin/python``)
+           so users do not have to manually ``export WF_ENV_CMD_*`` on every shell session.
+        3. Fallback to current ``sys.executable`` (useful for CPU stub/test mode & MuJoCo in ``world``).
         """
         env_var = f"WF_ENV_CMD_{env_name.upper()}"
         override = os.environ.get(env_var, "").strip()
         if override:
             return override.split()
+
+        conda_env = self._DEFAULT_CONDA_ENV_MAP.get(env_name)
+        if conda_env:
+            candidates: list[Path] = []
+            conda_prefix = os.environ.get("CONDA_PREFIX", "").strip()
+            if conda_prefix:
+                p = Path(conda_prefix)
+                base = p.parent.parent if p.parent.name == "envs" else p
+                candidates.append(base / "envs" / conda_env / "bin" / "python")
+            home = Path.home()
+            for root in (
+                home / "miniconda3",
+                home / "anaconda3",
+                home / "miniforge3",
+                home / "mambaforge",
+                Path("/opt/conda"),
+            ):
+                candidates.append(root / "envs" / conda_env / "bin" / "python")
+            for py_bin in candidates:
+                if py_bin.is_file():
+                    return [str(py_bin)]
+
         return [sys.executable]
 
     def run(
@@ -125,14 +157,18 @@ class SubprocessIntegrationOperator(BaseOperator):
         }
         payload_path.write_text(json.dumps(request, indent=2, ensure_ascii=False), encoding="utf-8")
 
+        py_cmd = self.resolve_python_executable(self.spec.env_name)
         cmd = [
-            *self.resolve_python_executable(self.spec.env_name),
+            *py_cmd,
             "-m",
             self.worker_module,
             "--request",
             str(payload_path),
         ]
         env = os.environ.copy()
+        if len(py_cmd) == 1 and Path(py_cmd[0]).is_file():
+            env_bin = str(Path(py_cmd[0]).parent)
+            env["PATH"] = f"{env_bin}{os.pathsep}{env.get('PATH', '')}"
         if ctx.gpu_id is not None:
             env["CUDA_VISIBLE_DEVICES"] = str(ctx.gpu_id)
 

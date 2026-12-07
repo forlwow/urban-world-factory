@@ -28,3 +28,24 @@
 - 4090 单卡显存账本与运行手册：[`../SERVER_SINGLE_GPU_GUIDE.md`](../SERVER_SINGLE_GPU_GUIDE.md)
 - 物理线解耦说明与碰撞地形契约：[`../physics/README.md`](../physics/README.md)
 - 真机传感器采集 SOP：[`../capture/S10_CAPTURE_SOP.md`](../capture/S10_CAPTURE_SOP.md)
+
+## 物理与视觉工件各自运行
+
+Keble04 的仿真从 TLS 碰撞场景开始。2DGS 重建输出视觉场景，两条路径在合成步骤汇合。新 MuJoCo 轨迹在 `artifact.json` 的 `summary.physics_scene_asset_id` 记录实际碰撞场景。重放读取该工件，并核对它和视觉工件的场景 ID 及米制变换。旧轨迹沿用原来的组合场景。
+
+已有闭环和 2DGS 模型时，可复用视觉资产做一次独立物理与合成检查：
+
+```bash
+source scripts/env_workspace.sh
+run_id="W03_keble04_splitcheck_$(date +%Y%m%d_%H%M%S)"
+MUJOCO_GL=egl wf run recipes/w3_oxford_keble_cpu_sim.yaml --run-id "$run_id"
+
+runs="$WM_DATA_ROOT/02_runs"
+base="$runs/W03_keble04_demo_closed_loop"
+python -m wf.integrations.gs2d.replay "$base" --gpu 1 \
+  --rollout-run "$runs/$run_id" --visual-run "$runs/W03_keble04_side_ab" \
+  --ground-texture --ground-photo-weight 1 --video \
+  --output "$runs/$run_id/report/diagnostics/side_ab_sync"
+```
+
+检查输出中的 `summary.json` 及两列合成视频。此 CPU 配方是 7 秒直行、转弯和停车。完整 26 秒闭环使用 `recipes/w3_oxford_keble_demo.yaml`。要比较 2DGS 提取的碰撞地形，在配方里设置 `collision_source: gs2d_tsdf`，同时将 `sim_s10.inputs_from` 显式设为 `[recon_gs2d]`。
