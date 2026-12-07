@@ -23,7 +23,6 @@ import os
 import re
 import shutil
 import struct
-import zlib
 from dataclasses import dataclass
 from itertools import zip_longest
 from pathlib import Path
@@ -39,6 +38,7 @@ from wf.core.artifacts import (
 )
 from wf.core.registry import BaseOperator, ExecutionContext, OperatorSpec, register_op
 from wf.core.storage import write_json
+from wf.native.terrain_hfield import build_hfield_and_boxes_from_cloud
 
 # =============================================================================
 # Pure-NumPy I/O helpers (PCD, 16-bit PNG hfield, COLMAP text/binary)
@@ -136,30 +136,6 @@ def write_binary_pcd_xyz(path: Path, pts: np.ndarray) -> None:
     ).encode("ascii")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(header + pts.astype("<f4").tobytes())
-
-
-def write_png_u16(path: Path, grid_u16: np.ndarray) -> None:
-    """Write a 2D ``uint16`` grayscale PNG using only Python stdlib ``zlib`` + ``struct``."""
-    arr = np.ascontiguousarray(grid_u16, dtype=">u2")
-    if arr.ndim != 2:
-        raise ValueError(f"Expected 2D array for 16-bit PNG, got shape {arr.shape}")
-    height, width = arr.shape
-
-    def _chunk(tag: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
-
-    # Filter byte 0 (None) prepended to each scanline
-    raw_rows = b"".join(b"\x00" + arr[r].tobytes() for r in range(height))
-    ihdr = struct.pack(">IIBBBBB", width, height, 16, 0, 0, 0, 0)
-    png = (
-        b"\x89PNG\r\n\x1a\n"
-        + _chunk(b"IHDR", ihdr)
-        + _chunk(b"IDAT", zlib.compress(raw_rows, level=6))
-        + _chunk(b"IEND", b"")
-    )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(png)
 
 
 # =============================================================================
@@ -1178,132 +1154,6 @@ def _colorize_and_save_tls_reprojection_check(
     return rgb_out
 
 
-def build_hfield_and_boxes_from_cloud(
-    pts_local: np.ndarray,
-    out_dir: Path,
-    cell_size_m: float = 0.05,
-    obstacle_min_h_m: float = 0.25,
-    obstacle_max_h_m: float = 2.5,
-    box_cell_m: float = 0.40,
-    max_boxes: int = 120,
-) -> dict[str, Any]:
-    """Convert a local-frame metric point cloud into a MuJoCo ``hfield`` PNG + piecewise ``box`` obstacles.
-
-    Why ``hfield`` + piecewise ``box``:
-      MuJoCo treats arbitrary non-convex meshes as convex hulls for collision,
-      which fills in concave steps/courtyards. A 2.5D ``hfield`` handles smooth
-      slopes, curbs, and low steps with exact non-convex contact, while walls and
-      pillars above ``obstacle_min_h_m`` are emitted as exact axis-aligned boxes.
-    """
-    pts = np.asarray(pts_local, dtype=np.float64)
-    if len(pts) < 4:
-        raise ValueError("Need at least 4 points to build terrain hfield")
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    x_min, y_min = float(pts[:, 0].min()), float(pts[:, 1].min())
-    x_max, y_max = float(pts[:, 0].max()), float(pts[:, 1].max())
-    span_x = max(x_max - x_min, 1.0)
-    span_y = max(y_max - y_min, 1.0)
-
-    ncol = int(np.clip(round(span_x / cell_size_m) + 1, 16, 512))
-    nrow = int(np.clip(round(span_y / cell_size_m) + 1, 16, 512))
-
-    # Map points into grid cells; keep low-percentile z as traversable ground surface
-    ix = np.clip(((pts[:, 0] - x_min) / span_x * (ncol - 1)).astype(np.int32), 0, ncol - 1)
-    iy = np.clip(((pts[:, 1] - y_min) / span_y * (nrow - 1)).astype(np.int32), 0, nrow - 1)
-
-    grid = np.full((nrow, ncol), np.nan, dtype=np.float64)
-    # Vectorized min-height pass for ground envelope (robust to walls/canopies overhanging walkways)
-    flat_idx = iy * ncol + ix
-    order = np.argsort(pts[:, 2])  # ascending z -> first hit per cell is lowest point
-    # Use 10th-percentile-like robustness by keeping lowest valid point clipped against deep outliers
-    z_floor_clip = float(np.percentile(pts[:, 2], 1)) - 0.10
-    valid_z = pts[order, 2] >= z_floor_clip
-    order = order[valid_z]
-    first_idx, first_pos = np.unique(flat_idx[order], return_index=True)
-    grid.ravel()[first_idx] = pts[order[first_pos], 2]
-
-    # Clamp cells that only saw walls/pillars (no ground points) to local ground median
-    known = np.isfinite(grid)
-    z_med = float(np.median(grid[known])) if np.any(known) else 0.0
-    # Iterative neighbor-mean hole fill so MuJoCo never sees NaNs or vertical cliffs at missing cells
-    filled = np.where(known, grid, z_med)
-    # Cap abrupt wall-only cells to at most z_med + 0.60 m in hfield (walls are represented by boxes)
-    filled = np.minimum(filled, z_med + 0.60)
-    for _ in range(12):
-        padded = np.pad(filled, 1, mode="edge")
-        nb_avg = 0.25 * (padded[:-2, 1:-1] + padded[2:, 1:-1] + padded[1:-1, :-2] + padded[1:-1, 2:])
-        filled = np.where(known & (grid <= z_med + 0.60), grid, nb_avg)
-
-    z_min = float(filled.min())
-    z_max = float(filled.max())
-    elev_span = max(z_max - z_min, 0.02)
-
-    # MuJoCo PNG hfield row 0 is +Y (top of image), so flip vertically relative to iy (0 = y_min)
-    norm = np.clip((filled - z_min) / elev_span, 0.0, 1.0)
-    png_u16 = np.round(norm[::-1, :] * 65535.0).astype(np.uint16)
-    hfield_path = out_dir / "terrain_tls_hfield.png"
-    write_png_u16(hfield_path, png_u16)
-
-    # Extract piecewise box obstacles for points strictly above local ground by >= obstacle_min_h_m
-    local_ground_z = filled[iy, ix]
-    rel_h = pts[:, 2] - local_ground_z
-    obst_mask = (rel_h >= obstacle_min_h_m) & (rel_h <= obstacle_max_h_m)
-    boxes: list[dict[str, Any]] = []
-    if np.any(obst_mask):
-        op = pts[obst_mask]
-        og = local_ground_z[obst_mask]
-        bx_idx = np.floor((op[:, 0] - x_min) / box_cell_m).astype(np.int32)
-        by_idx = np.floor((op[:, 1] - y_min) / box_cell_m).astype(np.int32)
-        cells: dict[tuple[int, int], list[int]] = {}
-        for i, (cx_i, cy_i) in enumerate(zip(bx_idx.tolist(), by_idx.tolist(), strict=True)):
-            cells.setdefault((cx_i, cy_i), []).append(i)
-        # Keep densest obstacle cells up to max_boxes
-        sorted_cells = sorted(cells.items(), key=lambda kv: len(kv[1]), reverse=True)[:max_boxes]
-        for idx_b, ((cx_i, cy_i), pt_ids) in enumerate(sorted_cells):
-            if len(pt_ids) < 3:
-                continue
-            sub = op[pt_ids]
-            z0 = float(np.median(og[pt_ids]))
-            z1 = float(np.percentile(sub[:, 2], 95))
-            h_box = max(z1 - z0, 0.20)
-            cx_m = x_min + (cx_i + 0.5) * box_cell_m
-            cy_m = y_min + (cy_i + 0.5) * box_cell_m
-            boxes.append(
-                {
-                    "name": f"tls_obst_{idx_b:03d}",
-                    "pos": [round(cx_m, 4), round(cy_m, 4), round(z0 + 0.5 * h_box, 4)],
-                    "size": [round(0.5 * box_cell_m, 4), round(0.5 * box_cell_m, 4), round(0.5 * h_box, 4)],
-                    "point_count": len(pt_ids),
-                }
-            )
-
-    cx_center = 0.5 * (x_min + x_max)
-    cy_center = 0.5 * (y_min + y_max)
-    # Sample ground height at spawn (0, 0)
-    ix0 = int(np.clip(round((0.0 - x_min) / span_x * (ncol - 1)), 0, ncol - 1))
-    iy0 = int(np.clip(round((0.0 - y_min) / span_y * (nrow - 1)), 0, nrow - 1))
-    spawn_ground_z = float(filled[iy0, ix0])
-
-    spec = {
-        "hfield_file": hfield_path.name,
-        "nrow": nrow,
-        "ncol": ncol,
-        "center_xy": [round(cx_center, 5), round(cy_center, 5)],
-        "bounds_xy": [round(x_min, 5), round(x_max, 5), round(y_min, 5), round(y_max, 5)],
-        # MuJoCo hfield size = (radius_x, radius_y, elevation_z, base_z)
-        "mujoco_size": [round(0.5 * span_x, 5), round(0.5 * span_y, 5), round(elev_span, 5), 0.15],
-        "z_min_m": round(z_min, 5),
-        "z_max_m": round(z_max, 5),
-        "spawn_xyz": [0.0, 0.0, round(spawn_ground_z + 0.45, 4)],
-        "spawn_yaw_rad": 0.0,
-        "num_obstacle_boxes": len(boxes),
-        "obstacle_boxes": boxes,
-    }
-    write_json(out_dir / "terrain_spec.json", spec)
-    return spec
-
-
 def _save_coverage_bev_plot(
     out_png: Path,
     pts_local: np.ndarray,
@@ -1713,6 +1563,8 @@ class OxfordSpiresIngestOp(BaseOperator):
                 cell_size_m=float(params.get("hfield_cell_m", 0.05)),
                 obstacle_min_h_m=float(params.get("obstacle_min_h_m", 0.25)),
                 box_cell_m=float(params.get("box_cell_m", 0.40)),
+                ground_percentile=float(params.get("hfield_ground_percentile", 15.0)),
+                spawn_xy=(0.0, 0.0),
             )
             # Sample forward ground-level walkway waypoints starting at S10 spawn (x >= 0).
             fwd_pts = walkway_cam_local[walkway_cam_local[:, 0] >= -0.25]

@@ -18,8 +18,10 @@ steps:
       scene_id: oxford_keble_04
       max_frames: 360
       walkway_length_m: 20.0
-      roi_margin_m: 5.0
+      spawn_offset_m: 4.5
+      roi_margin_m: 6.0
       hfield_cell_m: 0.05
+      hfield_ground_percentile: 15.0
       obstacle_min_h_m: 0.25
       box_cell_m: 0.40
 

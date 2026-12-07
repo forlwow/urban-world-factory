@@ -34,7 +34,6 @@ from wf.native.oxford_spires_ingest import (
     _load_colmap_text,
     _write_colmap_text,
     align_frames_to_gt_tum,
-    build_hfield_and_boxes_from_cloud,
     compute_local_walkway_transform,
     estimate_sim3_umeyama,
     extract_timestamp_and_cam,
@@ -42,8 +41,8 @@ from wf.native.oxford_spires_ingest import (
     read_tum_trajectory,
     select_walkway_frames,
     write_binary_pcd_xyz,
-    write_png_u16,
 )
+from wf.native.terrain_hfield import build_hfield_and_boxes_from_cloud, write_png_u16
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -151,6 +150,17 @@ def test_oxford_ingest_and_tls_scene_asset(tmp_path: Path) -> None:
     assert (raw_rec.path / "colmap" / "sparse" / "0" / "cameras.txt").exists()
     assert (raw_rec.path / "colmap" / "sparse" / "0" / "images.txt").exists()
     assert (raw_rec.path / "tls" / "terrain_tls_hfield.png").exists()
+    terrain_spec = json.loads((raw_rec.path / "tls" / "terrain_spec.json").read_text())
+    assert terrain_spec["spawn_xyz"][:2] == [0.0, 0.0]
+    assert terrain_spec["spawn_ground_observed"]
+    assert terrain_spec["ground_filter"] == {
+        "cell_size_m": 0.1,
+        "ground_percentile": 15.0,
+        "median_size": 3,
+        "smooth_passes": 1,
+        "edge_preserve_m": 0.04,
+    }
+    assert terrain_spec["walkway_waypoints_xyz"]
     assert raw_rec.meta.summary["camera_model_out"] == "PINHOLE"
     assert raw_rec.meta.summary["num_train"] == 6
     assert raw_rec.meta.summary["num_eval"] == 2
@@ -186,6 +196,33 @@ def test_w3_recipes_dag_validation(tmp_path: Path) -> None:
             assert deps["scene_tls"] == ["ingest"]
             assert deps["sim_s10"] == ["scene_tls"]
             assert deps["composite_demo"] == ["recon_gs2d", "sim_s10"]
+
+
+def test_w3_cpu_and_demo_ingest_share_metric_frame(tmp_path: Path) -> None:
+    source = _make_synthetic_oxford_source(tmp_path / "oxford_src")
+    data_root = DataRootManager(tmp_path / "data")
+    ingest = discover_all_ops().get("native.ingest.oxford_spires")
+    captures = []
+    for recipe_name in ("w3_oxford_keble_cpu_sim", "w3_oxford_keble_demo"):
+        recipe = Recipe.from_yaml(REPO_ROOT / "recipes" / f"{recipe_name}.yaml")
+        step = next(step for step in recipe.steps if step.id == "ingest")
+        params = {**step.params, "source_dir": str(source)}
+        assert params["spawn_offset_m"] == 4.5
+        assert params["roi_margin_m"] == 6.0
+        ctx = ExecutionContext(
+            run_id=recipe_name, step_id="ingest", data_root=data_root,
+            run_dir=data_root.run_dir(recipe_name), params=params, config_hash=recipe_name,
+        )
+        captures.append(ingest.run({}, ctx)[ArtifactKind.RAW_CAPTURE].path)
+
+    first, second = [
+        json.loads((path / "alignment.json").read_text())["T_local_world"] for path in captures
+    ]
+    np.testing.assert_array_equal(first, second)
+    first_terrain, second_terrain = [
+        json.loads((path / "tls" / "terrain_spec.json").read_text()) for path in captures
+    ]
+    assert first_terrain == second_terrain
 
 
 def test_side_view_ab_preserves_baseline_inputs_and_holdout(tmp_path: Path) -> None:

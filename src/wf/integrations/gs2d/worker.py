@@ -30,7 +30,7 @@ from wf.core.artifacts import (
 from wf.core.storage import DataRootManager, write_json
 from wf.integrations.gs2d.ground import load_ground_height
 from wf.integrations.gs2d.rgb_supervision import rgb_edge_fraction
-from wf.native.oxford_spires_ingest import build_hfield_and_boxes_from_cloud
+from wf.native.terrain_hfield import build_hfield_and_boxes_from_cloud
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -582,7 +582,10 @@ def _run_gs2d_reconstruct(req: dict[str, Any]) -> None:
             geom_metrics["gs2d_mesh_vertices"] = int(len(mesh_xyz))
             geom_metrics["tls_vs_2dgs_ground"] = compute_tls_vs_cloud_elevation_metrics(tls_xyz, mesh_xyz)
             gs2d_phys_dir = phys_dir / "gs2d_hfield"
-            gs2d_spec = build_hfield_and_boxes_from_cloud(mesh_xyz, out_dir=gs2d_phys_dir)
+            spawn_x, spawn_y, _ = tls_spec["spawn_xyz"]
+            gs2d_spec = build_hfield_and_boxes_from_cloud(
+                mesh_xyz, out_dir=gs2d_phys_dir, spawn_xy=(spawn_x, spawn_y),
+            )
         except Exception as exc:
             geom_metrics["gs2d_mesh_compare_error"] = str(exc)
 

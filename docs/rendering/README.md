@@ -17,7 +17,7 @@
   - **输入（`RawCapture`）**：由真机采集线（[`../capture/README.md`](../capture/README.md)）或公开数据集经 LiDAR SLAM（如 `lightning-lm-deep-robotics`）生成的无漂移米制点云 + 标定去畸变后的四目图像与精确 6-DoF 位姿。
   - **输出（`SceneAsset`）**：
     - 视觉侧：3DGS 高斯资产（`.ply` / NuRec `.usd`）与相机渲染参数；
-    - 物理侧：复用物理线通用模块（规划 `src/wf/native/terrain_hfield.py`）从同一份米制 LiDAR 点云生成平滑 `hfield + box` 或 3D 碰撞网格，保证视觉与物理 1:1 米制对齐。
+    - 物理侧：复用已落地的[通用地形模块](../../src/wf/native/terrain_hfield.py)，从同一份米制 LiDAR 点云生成保边平滑的 `hfield + box`，保证视觉与物理 1:1 米制对齐。
   - **合成与验收**：复用 `RolloutEpisode` 导出的 `cameras/*_c2w`、内参和 `sensors/fg_depth_third_person`，支持与 2DGS / PGSR 在相同轨迹和留出视角下做 A/B 横向评测（PSNR / SSIM / LPIPS / 分距离深度 P95 / 遮挡误差）。
 
 ---
@@ -33,7 +33,7 @@
 
 Keble04 的仿真从 TLS 碰撞场景开始。2DGS 重建输出视觉场景，两条路径在合成步骤汇合。新 MuJoCo 轨迹在 `artifact.json` 的 `summary.physics_scene_asset_id` 记录实际碰撞场景。重放读取该工件，并核对它和视觉工件的场景 ID 及米制变换。旧轨迹沿用原来的组合场景。
 
-已有闭环和 2DGS 模型时，可复用视觉资产做一次独立物理与合成检查：
+CPU 短测与 2DGS demo 使用相同的米制对齐参数（出生偏移 4.5 m、ROI 边距 6.0 m）。两套配方的新 TLS 工件共用保边地形模块。已有闭环和 `side_ab` 模型时，用新 run ID 生成物理轨迹并合成：
 
 ```bash
 source scripts/env_workspace.sh

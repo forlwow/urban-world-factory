@@ -31,6 +31,7 @@ steps:
       gs_max_init_points: 100000
       roi_margin_m: 6.0
       hfield_cell_m: 0.05
+      hfield_ground_percentile: 15.0
       obstacle_min_h_m: 0.25
       box_cell_m: 0.40
 
