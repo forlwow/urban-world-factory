@@ -172,6 +172,22 @@ def test_terrain_hfield_offset_cloud_and_explicit_spawn_validation(tmp_path: Pat
         )
 
 
+def test_shared_mjcf_terrain_accepts_default_and_explicit_friction(tmp_path: Path) -> None:
+    import xml.etree.ElementTree as ET
+
+    from wf.integrations.deeprobotics_s10.mujoco_terrain import inject_external_hfield_and_boxes
+
+    build_hfield_and_boxes_from_cloud(_make_cobblestone_curb_cloud(), tmp_path)
+
+    for kwargs, expected in (({}, "1.000 0.01 0.01"),
+                             ({"friction_str": "1.5 0.01 0.01"}, "1.5 0.01 0.01")):
+        root = ET.fromstring("<mujoco><worldbody/></mujoco>")
+        spawn_xyz, _ = inject_external_hfield_and_boxes(root, tmp_path, {}, **kwargs)
+        ground = root.find("./worldbody/geom[@name='external_terrain_ground']")
+        assert ground is not None and ground.get("friction") == expected
+        assert len(spawn_xyz) == 3
+
+
 def test_terrain_hfield_invalid_inputs_raise() -> None:
     with pytest.raises(ValueError, match="at least 4 finite"):
         rasterize_ground_heightfield(np.zeros((2, 3)))
@@ -606,6 +622,8 @@ def test_live_mujoco_worker_end_to_end_pr3_contract_cameras_and_closed_loop(
     tel = read_episode_telemetry(ep_dir)
 
     # 1. PR #5 physics stability invariants
+    rollout_rec = ArtifactRecord.from_dir(out_dir)
+    assert rollout_rec.meta.summary["physics_scene_asset_id"] == scene_rec.artifact_id
     diag = meta.extra["physics_diagnostics"]
     assert diag["mujoco_dt_sec"] == pytest.approx(MUJOCO_SIM_DT_SEC)
     assert diag["mujoco_decimation"] == MUJOCO_POLICY_DECIMATION
