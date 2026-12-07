@@ -9,7 +9,7 @@
 1. **铁律 1：代码与大文件物理隔离（严禁大文件进 Git）**
    - Git 仅存放源码、YAML 配置、补丁、脚本、文档与极小单测样例。
    - 所有原始采集包（`.mcap`/`.bag`）、3D 资产（`.ply`/`.obj`/`.usd`）、轨迹数据（`.h5`/`.mp4`）和模型权重（`.onnx`/`.pt`/`.safetensors`）一律放在服务器数据盘 `$WM_DATA_ROOT` 下（详见 [DATA_CONTRACT.md](DATA_CONTRACT.md)）。
-   - CI 流水线会在每个 PR 自动扫描 `git ls-files`，命中禁止后缀将直接拦截合并。
+   - PR 合并前运行 `bash scripts/check_local.sh`，检查 `git ls-files` 中是否包含禁止提交的文件。
 
 2. **铁律 2：自研核心与第三方库物理隔离（「一库一舱」）**
    - `src/wf/core/`：纯 CPU 微内核，**严禁导入或提及任何第三方算法库**。
@@ -60,7 +60,13 @@
 1. **`main` 分支保护原则**：
    - **禁止删除 `main` 分支**；
    - **禁止强制推送（`git push --force`）到 `main`**；
-   - **禁止直接向 `main` 推送提交，所有变更必须通过 Feature Branch + Pull Request 合并**，并确保 `.github/workflows/ci.yml` 全部检查通过（`ruff` + 禁止大文件检查 + `pytest` + `wf validate` + CPU 冒烟测试）。
+   - **禁止直接向 `main` 推送提交，所有变更必须通过 Feature Branch + Pull Request 合并**。
+   - 合并前在目标提交上执行本地检查，并在 PR 中记录结果。首次使用时安装开发依赖。
+     ```bash
+     python -m pip install -e '.[dev]'
+     bash scripts/check_local.sh
+     ```
+     脚本运行 `ruff`、跟踪文件检查、`pytest`、配方校验与 CPU 冒烟测试。真实 S10 MuJoCo 回归所需的模型和权重通过 `S10_MJCF_XML` 与 `S10_POLICY_ONNX` 指定，缺少依赖或资产时，`pytest` 会列出跳过项。
 2. **分支命名**：
    - 新功能/新插件：`feat/<topic>`（例：`feat/s10-isaac-rollout`、`feat/gs2d-mesh-export`）
    - Bug 修复：`fix/<topic>`
