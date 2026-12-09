@@ -1,0 +1,273 @@
+"""Train and render a static metric scene with the pinned gsplat API."""
+
+from __future__ import annotations
+
+import functools
+import math
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+from gsplat import export_splats, rasterization
+from gsplat.strategy import MCMCStrategy
+from pytorch_msssim import ssim
+from scipy.spatial import cKDTree
+
+from wf.native.oxford_spires_lidar import load_json
+
+_SH0 = 0.28209479177387814
+
+
+def render(splats, c2w, camera, width, height, sh_degree):
+    return rasterization(
+        means=splats["means"],
+        quats=splats["quats"],
+        scales=splats["scales"].exp(),
+        opacities=splats["opacities"].sigmoid(),
+        colors=torch.cat((splats["sh0"], splats["shN"]), dim=1),
+        viewmats=torch.linalg.inv(c2w)[None],
+        Ks=camera[None],
+        width=width,
+        height=height,
+        sh_degree=sh_degree,
+        packed=True,
+        near_plane=0.05,
+        far_plane=100.0,
+        render_mode="RGB+ED",
+    )
+
+
+def camera_matrix(intrinsics):
+    fx, fy, cx, cy = intrinsics
+    return ((fx, 0.0, cx), (0.0, fy, cy), (0.0, 0.0, 1.0))
+
+
+def _load_frame(entry, capture, image_root, scale):
+    path = image_root / entry["name"]
+    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if image is None:
+        raise FileNotFoundError(f"Cannot read {path}")
+    height, width = image.shape[:2]
+    if (width, height) != (entry["width"], entry["height"]):
+        raise ValueError(f"Training image has unexpected dimensions: {path}")
+    out_w, out_h = round(width * scale), round(height * scale)
+    sx, sy = out_w / width, out_h / height
+    if (out_w, out_h) != (width, height):
+        image = cv2.resize(image, (out_w, out_h), interpolation=cv2.INTER_AREA)
+    fx, fy, cx, cy = entry["intrinsics"]
+    camera = camera_matrix((fx * sx, fy * sy, (cx + 0.5) * sx - 0.5, (cy + 0.5) * sy - 0.5))
+    c2w = np.array(entry["c2w"], dtype=np.float32)
+    pixels = np.empty((0, 2), dtype=np.int64)
+    depth = np.empty(0, dtype=np.float32)
+    if entry["depth"]:
+        with np.load(capture / entry["depth"]) as target:
+            if len(target["depth_m"]):
+                xy = np.floor((target["pixels"] + 0.5) * (sx, sy)).astype(np.int64)
+                linear = xy[:, 1] * out_w + xy[:, 0]
+                order = np.lexsort((target["depth_m"], linear))
+                _, first = np.unique(linear[order], return_index=True)
+                keep = order[first]
+                pixels = xy[keep]
+                depth = target["depth_m"][keep]
+    return cv2.cvtColor(image, cv2.COLOR_BGR2RGB), c2w, camera, pixels, depth
+
+
+def _initialize(capture: Path, sh_degree: int, seed: int):
+    with np.load(capture / "seeds.npz") as values:
+        xyz = values["xyz"]
+        rgb = values["rgb"].astype(np.float32) / 255
+    distances, _ = cKDTree(xyz).query(xyz, k=4)
+    scales = np.clip(np.sqrt((distances[:, 1:] ** 2).mean(axis=1)), 0.01, 0.35)
+    n = len(xyz)
+    torch.manual_seed(seed)
+    tensors = {
+        "means": torch.tensor(xyz, dtype=torch.float32, device="cuda"),
+        "scales": torch.tensor(np.log(scales), dtype=torch.float32, device="cuda")[:, None].repeat(
+            1, 3
+        ),
+        "quats": torch.tensor([1.0, 0, 0, 0], device="cuda").repeat(n, 1),
+        "opacities": torch.full((n,), math.log(0.1 / 0.9), device="cuda"),
+        "sh0": torch.tensor((rgb - 0.5) / _SH0, device="cuda")[:, None],
+        "shN": torch.zeros((n, (sh_degree + 1) ** 2 - 1, 3), device="cuda"),
+    }
+    return torch.nn.ParameterDict(
+        {key: torch.nn.Parameter(value) for key, value in tensors.items()}
+    )
+
+
+def _frame_on_gpu(frame):
+    image, c2w, camera, pixels, depth = frame
+    return (
+        torch.from_numpy(image).to("cuda").float() / 255,
+        torch.from_numpy(c2w).to("cuda"),
+        torch.tensor(camera, dtype=torch.float32, device="cuda"),
+        torch.from_numpy(pixels).to("cuda"),
+        torch.from_numpy(depth).to("cuda"),
+    )
+
+
+def _photo_ssim(gt, prediction):
+    return ssim(gt.permute(2, 0, 1)[None], prediction.permute(2, 0, 1)[None], data_range=1.0)
+
+
+def _depth_loss(depth, alpha, pixels, target):
+    u, v = pixels.T
+    confidence = alpha[0, v, u, 0]
+    estimate = depth[0, v, u]
+    residual = F.smooth_l1_loss(estimate, target, beta=0.1, reduction="none")
+    return (residual * confidence.detach() + 0.3 * (1 - confidence)).mean()
+
+
+@torch.no_grad()
+def _evaluate(splats, load_frame, ids, degree, perceptual):
+    if perceptual is not None:
+        perceptual.to("cuda").eval()
+    results = []
+    for index in ids:
+        image, c2w, camera, _, _ = _frame_on_gpu(load_frame(index))
+        height, width = image.shape[:2]
+        colors, _, _ = render(splats, c2w, camera, width, height, degree)
+        prediction = colors[0, ..., :3].clamp(0, 1)
+        mse = F.mse_loss(prediction, image).clamp_min(1e-10)
+        row = dict(psnr_db=float(-10 * mse.log10()), ssim=float(_photo_ssim(image, prediction)))
+        if perceptual is not None:
+            a = image.permute(2, 0, 1)[None]
+            b = prediction.permute(2, 0, 1)[None]
+            row["lpips"] = float(perceptual(a, b, normalize=True).item())
+        results.append(row)
+    average = {key: float(np.mean([row[key] for row in results])) for key in results[0]}
+    return results, average
+
+
+def train(capture: Path, visual: Path, params: dict) -> dict:
+    import time
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("gsplat training requires an NVIDIA CUDA GPU in the gsplat environment")
+    start = time.monotonic()
+    data = load_json(capture / "frames.json")
+    if data["depth_mode"] != "camera_z_m":
+        raise ValueError("Expected axial depth in meters for gsplat RGB+ED")
+    entries = data["frames"]
+    image_root = Path(data["image_root"])
+    iterations = int(params["iterations"])
+    max_points = int(params["max_points"])
+    depth_weight = float(params["depth_weight"])
+    degree = int(params["sh_degree"])
+    scale = float(params["resolution_scale"])
+    seed = int(params["seed"])
+    if iterations <= 0 or max_points < 4 or not 0 <= degree <= 3 or not 0 < scale <= 1:
+        raise ValueError("Invalid training budget, SH degree or resolution")
+    if not math.isfinite(depth_weight) or depth_weight < 0:
+        raise ValueError("depth_weight must be finite and nonnegative")
+    train_ids = [i for i, entry in enumerate(entries) if entry["split"] == "train"]
+    test_ids = [i for i, entry in enumerate(entries) if entry["split"] == "holdout"]
+    if (
+        not train_ids
+        or not test_ids
+        or (depth_weight and not any(entries[i]["depth"] for i in train_ids))
+    ):
+        raise ValueError("Empty training/holdout split or missing mobile LiDAR targets")
+
+    @functools.lru_cache(maxsize=16)
+    def load_frame(index):
+        return _load_frame(entries[index], capture, image_root, scale)
+
+    perceptual = None
+    if params["lpips"]:
+        import lpips
+
+        # Resolve weights before training; keep the model on the CPU until evaluation.
+        perceptual = lpips.LPIPS(net="alex")
+
+    rng = np.random.default_rng(seed)
+    torch.cuda.reset_peak_memory_stats()
+    splats = _initialize(capture, degree, seed)
+    if len(splats["means"]) > max_points:
+        raise ValueError("MCMC cap is below the input seed count")
+    camera_centers = np.array([entries[i]["c2w"] for i in train_ids])[:, :3, 3]
+    scene_radius = max(
+        1.0, float(np.linalg.norm(camera_centers - camera_centers.mean(0), axis=1).max())
+    )
+    lrs = dict(
+        means=1.6e-4 * scene_radius,
+        scales=5e-3,
+        quats=1e-3,
+        opacities=5e-2,
+        sh0=2.5e-3,
+        shN=1.25e-4,
+    )
+    optimizers = {
+        key: torch.optim.Adam([{"params": splats[key], "name": key}], lr=lr, eps=1e-15)
+        for key, lr in lrs.items()
+    }
+    scheduler = torch.optim.lr_scheduler.ExponentialLR(
+        optimizers["means"], gamma=0.01 ** (1 / iterations)
+    )
+    strategy = MCMCStrategy(cap_max=max_points, refine_stop_iter=min(iterations, 25_000))
+    strategy.check_sanity(splats, optimizers)
+    state = strategy.initialize_state()
+    order = np.empty(0, dtype=np.int64)
+    supervised_steps = 0
+    active_degree = 0
+    for step in range(iterations):
+        if step % len(train_ids) == 0:
+            order = rng.permutation(train_ids)
+        image, c2w, camera, pixels, target = _frame_on_gpu(
+            load_frame(int(order[step % len(train_ids)]))
+        )
+        height, width = image.shape[:2]
+        active_degree = min(degree, step // 1000)
+        values, alpha, info = render(splats, c2w, camera, width, height, active_degree)
+        prediction = values[0, ..., :3]
+        rgb_loss = 0.8 * F.l1_loss(prediction, image) + 0.2 * (1 - _photo_ssim(image, prediction))
+        loss = rgb_loss + 0.01 * (
+            splats["opacities"].sigmoid().mean() + splats["scales"].exp().mean()
+        )
+        if depth_weight and len(target):
+            loss = loss + depth_weight * _depth_loss(values[..., 3], alpha, pixels, target)
+            supervised_steps += 1
+        loss.backward()
+        for optimizer in optimizers.values():
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+        scheduler.step()
+        strategy.step_post_backward(
+            splats, optimizers, state, step, info, lr=scheduler.get_last_lr()[0]
+        )
+        if step % 250 == 0 or step == iterations - 1:
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"Nonfinite training loss at step {step}")
+            print(
+                f"{step + 1}/{iterations} loss={float(loss.detach()):.5f} splats={len(splats['means'])}",
+                flush=True,
+            )
+    if depth_weight and not supervised_steps:
+        raise RuntimeError("Depth-supervised run did not sample any measured depth")
+
+    tensors = {name: tensor.detach().cpu() for name, tensor in splats.items()}
+    np.savez(
+        visual / "checkpoint.npz",
+        sh_degree=active_degree,
+        **{name: value.numpy() for name, value in tensors.items()},
+    )
+    ply_tensors = dict(tensors)
+    ply_tensors["shN"] = ply_tensors["shN"][:, : (active_degree + 1) ** 2 - 1]
+    export_splats(**ply_tensors, format="ply", save_to=str(visual / "splat.ply"))
+    train_peak = int(torch.cuda.max_memory_reserved())
+    rows, average = _evaluate(splats, load_frame, test_ids, active_degree, perceptual)
+    return {
+        "holdout_mean": average,
+        "holdout_frames": [
+            {"name": entries[index]["name"], "camera": entries[index]["camera"], **row}
+            for index, row in zip(test_ids, rows, strict=True)
+        ],
+        "gaussians": len(tensors["means"]),
+        "depth_supervised_steps": supervised_steps,
+        "training_peak_reserved_bytes": train_peak,
+        "peak_reserved_bytes": int(torch.cuda.max_memory_reserved()),
+        "elapsed_seconds": round(time.monotonic() - start, 2),
+        "gpu": torch.cuda.get_device_name(),
+    }

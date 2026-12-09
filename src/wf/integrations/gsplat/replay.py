@@ -1,0 +1,273 @@
+"""Render an existing S10 rollout and compare against independent TLS depth."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from contextlib import ExitStack
+from pathlib import Path
+
+import h5py
+import imageio.v2 as imageio
+import numpy as np
+
+from wf.core.storage import write_json
+from wf.native.oxford_spires_lidar import load_json, project_mobile_depth
+from wf.native.render_geometry import (
+    load_ground_surface,
+    robot_visibility_mask,
+    zbuffer_composite_frame,
+)
+
+_CAMERAS = ("cam_front", "cam_back", "cam_left", "cam_right", "third_person")
+
+
+def _measure(depth, alpha, pixels, target, ground_hits, fg_depth, depth_bias_m):
+    u, v = pixels.T
+    predicted = depth[v, u]
+    coverage = (alpha[v, u] >= 0.5) & np.isfinite(predicted) & (predicted > 0.05)
+    near = (target >= 2) & (target <= 8)
+    ground = ground_hits & (target <= 8)
+    errors = np.abs(predicted[near & coverage] - target[near & coverage])
+    stats = {
+        "reference_2_8m": int(near.sum()),
+        "covered_2_8m": int((near & coverage).sum()),
+        "near_ground_rays": int(ground.sum()),
+        "near_ground_missing": int((ground & ~coverage).sum()),
+        "occlusion_reference_rays": 0,
+        "occlusion_disagreement": 0,
+    }
+    if fg_depth is not None:
+        fg = fg_depth[v, u]
+        valid_fg = robot_visibility_mask(fg)
+        vis = robot_visibility_mask(fg, predicted, depth_bias_m=depth_bias_m, bg_alpha=alpha[v, u])
+        ref_vis = robot_visibility_mask(fg, target, depth_bias_m=depth_bias_m)
+        stats["occlusion_reference_rays"] = int(valid_fg.sum())
+        stats["occlusion_disagreement"] = int((valid_fg & (vis != ref_vis)).sum())
+    return stats, errors
+
+
+def _summary(totals, histogram):
+    count = int(histogram.sum())
+    index = int(np.searchsorted(np.cumsum(histogram), np.ceil(0.90 * count))) if count else 0
+    return {
+        **totals,
+        "coverage_2_8m": totals["covered_2_8m"] / max(1, totals["reference_2_8m"]),
+        "near_ground_missing_fraction": (
+            totals["near_ground_missing"] / totals["near_ground_rays"]
+            if totals["near_ground_rays"]
+            else None
+        ),
+        "occlusion_disagreement_fraction": (
+            totals["occlusion_disagreement"] / totals["occlusion_reference_rays"]
+            if totals["occlusion_reference_rays"]
+            else None
+        ),
+        "abs_depth_p90_m": round((index + 1) * 0.01, 3) if count else None,
+        "abs_depth_p90_bin_m": 0.01,
+    }
+
+
+def render_episode(
+    episode: Path,
+    output: Path,
+    render_frame: Callable,
+    cameras: tuple[str, ...],
+    tls_points: np.ndarray,
+    ground,
+    depth_bias_m: float,
+) -> dict:
+    """Stream raw backgrounds, depth, and third-person composite to disk."""
+    output.mkdir(parents=True, exist_ok=True)
+    meta = load_json(episode / "meta.json")
+    intrinsics = meta["extra"]["camera_intrinsics"]
+    fps = meta["fps"]
+    totals = {name: {} for name in cameras}
+    histograms = {name: np.zeros(10_001, dtype=np.int64) for name in cameras}
+    paths = {name: output / f"{name}_background.mp4" for name in cameras}
+    composite = output / "third_person_composited.mp4"
+    side_by_side = output / "sync_demo.mp4"
+    with ExitStack() as stack:
+        source = stack.enter_context(h5py.File(episode / "telemetry.h5", "r"))
+        timestamps = source["timestamps"][:]
+        if not len(timestamps):
+            raise ValueError(f"No frames recorded in {episode}")
+        target = stack.enter_context(h5py.File(output / "background_depth.h5", "w"))
+        target.attrs["depth_mode"] = "camera_z_m"
+        target.attrs["invalid_depth"] = "nan (alpha < 0.5 or invalid projected depth)"
+        target["timestamps"] = timestamps
+        log = stack.enter_context((output / "frames.jsonl").open("w", encoding="utf-8"))
+        video_args = dict(fps=fps, codec="libx264", quality=8, macro_block_size=1)
+        writers = {
+            name: stack.enter_context(imageio.get_writer(str(path), **video_args))
+            for name, path in paths.items()
+        }
+        fg_depths, reader, merged_writer, sync_writer = None, None, None, None
+        if "third_person" in cameras:
+            fg_depths = source["sensors/fg_depth_third_person"]
+            if len(fg_depths) != len(timestamps):
+                raise ValueError(f"Foreground depth is out of sync in {episode}")
+            reader = stack.enter_context(
+                imageio.get_reader(str(episode / "videos" / "third_person_fg.mp4"))
+            )
+            merged_writer = stack.enter_context(imageio.get_writer(str(composite), **video_args))
+            if "cam_front" in cameras:
+                sync_writer = stack.enter_context(
+                    imageio.get_writer(str(side_by_side), **video_args)
+                )
+        poses = {}
+        for camera in cameras:
+            poses[camera] = source[f"cameras/{camera}_c2w"]
+            if len(poses[camera]) != len(timestamps):
+                raise ValueError(f"Camera {camera} is out of sync in {episode}")
+            k = intrinsics[camera]
+            width, height = int(k["width"]), int(k["height"])
+            group = target.create_group(camera)
+            for key in ("depth_m", "alpha"):
+                group.create_dataset(
+                    key,
+                    (len(timestamps), height, width),
+                    dtype="f4",
+                    chunks=(1, height, width),
+                    compression="lzf",
+                )
+        for index, timestamp in enumerate(timestamps):
+            merged_rgb, front_rgb = None, None
+            for camera in cameras:
+                k = intrinsics[camera]
+                width, height = int(k["width"]), int(k["height"])
+                intr = [k[name] for name in ("fx", "fy", "cx", "cy")]
+                c2w = poses[camera][index]
+                rgb, depth, alpha = render_frame(c2w, intr, width, height)
+                valid = (alpha >= 0.5) & np.isfinite(depth) & (depth > 0.05)
+                target[f"{camera}/depth_m"][index] = np.where(valid, depth, np.nan)
+                target[f"{camera}/alpha"][index] = alpha
+                writers[camera].append_data(np.ascontiguousarray(rgb))
+                fg_depth = (
+                    fg_depths[index] if camera == "third_person" and fg_depths is not None else None
+                )
+                # TLS references use the same camera matrix as the visual renderer.
+                pixels, reference, tls_indices = project_mobile_depth(
+                    tls_points, c2w, intr, width, height
+                )
+                xyz = tls_points[tls_indices]
+                ground_z = ground.height_at(xyz[:, :2])
+                ground_hits = np.abs(xyz[:, 2] - ground_z) <= 0.15
+                stats, errors = _measure(
+                    depth, alpha, pixels, reference, ground_hits, fg_depth, depth_bias_m
+                )
+                for key, value in stats.items():
+                    totals[camera][key] = totals[camera].get(key, 0) + value
+                histograms[camera] += np.bincount(
+                    np.minimum((errors / 0.01).astype(np.int64), 10_000), minlength=10_001
+                )
+                log.write(
+                    json.dumps(
+                        {
+                            "frame": index,
+                            "time_s": round(float(timestamp - timestamps[0]), 5),
+                            "camera": camera,
+                            **stats,
+                            "abs_depth_p90_m": float(np.percentile(errors, 90))
+                            if len(errors)
+                            else None,
+                        }
+                    )
+                    + "\n"
+                )
+                if fg_depth is not None:
+                    fg_rgb = np.asarray(reader.get_next_data())
+                    if fg_rgb.shape != rgb.shape or fg_depth.shape != depth.shape:
+                        raise ValueError(
+                            f"Foreground size differs from the recorded camera in {episode}"
+                        )
+                    merged_rgb = zbuffer_composite_frame(
+                        fg_rgb,
+                        fg_depth,
+                        rgb,
+                        depth,
+                        depth_bias_m=depth_bias_m,
+                        bg_alpha=alpha,
+                    )
+                    merged_writer.append_data(np.ascontiguousarray(merged_rgb))
+                elif camera == "cam_front":
+                    front_rgb = rgb
+            if sync_writer is not None:
+                # The archived Keble rollout records identical dimensions for these cameras.
+                sync_writer.append_data(
+                    np.ascontiguousarray(np.concatenate((merged_rgb, front_rgb), axis=1))
+                )
+        if reader is not None and reader.count_frames() != len(timestamps):
+            raise ValueError(f"Foreground video frame count differs from telemetry in {episode}")
+
+    videos = [path.name for path in paths.values()]
+    if "third_person" in cameras:
+        videos.append(composite.name)
+        if "cam_front" in cameras:
+            videos.append(side_by_side.name)
+    result = {
+        "frames": len(timestamps),
+        "fps": fps,
+        "videos": videos,
+        "views": {camera: _summary(totals[camera], histograms[camera]) for camera in cameras},
+    }
+    write_json(output / "summary.json", result)
+    return result
+
+
+def replay(scene: Path, rollout: Path, tls_scene: Path, output: Path, params: dict) -> dict:
+    import torch
+
+    from wf.integrations.gsplat.train import camera_matrix, render
+
+    cameras = tuple(params["cameras"])
+    if (
+        not cameras
+        or len(set(cameras)) != len(cameras)
+        or any(name not in _CAMERAS for name in cameras)
+    ):
+        raise ValueError(f"Camera list must contain distinct names from {_CAMERAS}")
+    if not np.isfinite(params["depth_bias_m"]) or params["depth_bias_m"] < 0:
+        raise ValueError("depth_bias_m must be finite and nonnegative")
+    if not torch.cuda.is_available():
+        raise RuntimeError("gsplat replay requires the isolated CUDA environment")
+    torch.cuda.reset_peak_memory_stats()
+    with np.load(scene / "visual" / "checkpoint.npz", allow_pickle=False) as model:
+        splats = {
+            name: torch.from_numpy(model[name]).to("cuda")
+            for name in model.files
+            if name != "sh_degree"
+        }
+        degree = int(model["sh_degree"].item())
+    graph = load_json(tls_scene / "scene_graph.json")
+    capture = Path(graph["extra"]["raw_capture_dir"])
+    if not capture.is_dir():
+        capture = tls_scene.parent.parent / "raw_captures" / capture.name
+    tls_points = np.load(capture / "tls" / "cropped_local.npy").astype(np.float32)
+    terrain = tls_scene / graph["extra"]["terrain_spec_relpath"]
+    ground = load_ground_surface(terrain.parent, load_json(terrain))
+
+    @torch.no_grad()
+    def render_frame(c2w, intr, width, height):
+        pose = torch.as_tensor(c2w, dtype=torch.float32, device="cuda")
+        matrix = torch.tensor(camera_matrix(intr), dtype=torch.float32, device="cuda")
+        values, alphas, _ = render(splats, pose, matrix, width, height, degree)
+        rgb = (values[0, ..., :3].clamp(0, 1) * 255).round().byte().cpu().numpy()
+        return rgb, values[0, ..., 3].cpu().numpy(), alphas[0, ..., 0].cpu().numpy()
+
+    episodes = sorted(path for path in rollout.glob("ep_*") if (path / "telemetry.h5").is_file())
+    if not episodes:
+        raise ValueError(f"No recorded episodes in {rollout}")
+    result = {
+        episode.name: render_episode(
+            episode,
+            output / episode.name,
+            render_frame,
+            cameras,
+            tls_points,
+            ground,
+            float(params["depth_bias_m"]),
+        )
+        for episode in episodes
+    }
+    return {"episodes": result, "peak_reserved_bytes": int(torch.cuda.max_memory_reserved())}

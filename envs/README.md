@@ -8,6 +8,7 @@
 | `deeprobotics_s10` | `integrations/deeprobotics_s10` | Python 3.11 + Isaac Sim 5.1.0 + Isaac Lab 2.3.2 + RSL-RL 5.0.1 (`envs/deeprobotics_s10/setup_4090_env.sh`) | 8–16 GB |
 | `deeprobotics_s10_mujoco` | `integrations/deeprobotics_s10` | Python 3.10–3.12 + MuJoCo + ONNX Runtime + EGL (`envs/deeprobotics_s10_mujoco/setup_mujoco_env.sh`) | 0 GB（纯 CPU/EGL） |
 | `gs2d` | `integrations/gs2d` | Python 3.10 + CUDA 11.8/12.1 + 2DGS rasterizer + GLOMAP | 10–18 GB |
+| `gsplat` | `integrations/gsplat` | Python 3.10 + PyTorch 2.4.0/cu124 + gsplat 1.5.3（`envs/gsplat/setup_4090_env.sh`） | 记录训练及回放峰值 |
 | `pgsr` | `integrations/pgsr` | Python 3.10 + CUDA 11.8/12.1 + PGSR | 12–18 GB |
 | `nvidia_fixer` | `integrations/nvidia_fixer` | Python 3.10/3.11 + Diffusers + `nv-tlabs/Fixer` | **~4.6 GB** |
 | `qwen_vl` | `integrations/qwen_vl` | Python 3.11 + vLLM / Transformers (`Qwen2.5-VL-7B-Instruct` 离线批处理) | 10–18 GB |

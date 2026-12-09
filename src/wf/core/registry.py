@@ -84,6 +84,7 @@ class SubprocessIntegrationOperator(BaseOperator):
     worker_module: str = ""
     _DEFAULT_CONDA_ENV_MAP: dict[str, str] = {
         "gs2d": "gs2d",
+        "gsplat": "gsplat",
         "deeprobotics_s10": "isaac_s10",
         "pgsr": "pgsr",
         "nvidia_fixer": "fixer",

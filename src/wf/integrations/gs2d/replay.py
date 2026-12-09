@@ -40,6 +40,8 @@ from wf.integrations.gs2d.worker import (
     robot_visibility_mask,
     write_low_altitude_audit,
 )
+from wf.native.render_geometry import physics_scene_for_replay as physics_scene_for_replay
+from wf.native.render_geometry import validate_scene_alignment as validate_scene_alignment
 
 CAMERAS = ("third_person", "cam_front")
 ONBOARD_CAMERAS = ("cam_front", "cam_back", "cam_left", "cam_right")
@@ -48,40 +50,6 @@ ONBOARD_HOLDOUT_TIMES_S = (1.5, 2.52, 4.68, 7.98, 8.52, 11.52, 14.52, 16.98, 18.
 
 def _load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
-
-
-def physics_scene_for_replay(source: dict[str, Any], *, require_provenance: bool = False) -> Path:
-    """Resolve the collision asset recorded by MuJoCo, with legacy run support."""
-    visual_scene = Path(source["inputs"]["scene_asset"])
-    metadata_path = Path(source["inputs"]["rollout_episode"]) / "artifact.json"
-    meta = _load_json(metadata_path) if metadata_path.is_file() else {}
-    asset_id = meta.get("summary", {}).get("physics_scene_asset_id")
-    if not asset_id:
-        if require_provenance:
-            raise ValueError("The rollout lacks recorded physics SceneAsset provenance")
-        return visual_scene
-    if Path(asset_id).name != asset_id or asset_id in (".", ".."):
-        raise ValueError(f"Invalid physics scene artifact ID: {asset_id}")
-    scene = visual_scene.parent / asset_id
-    if not (scene / "scene_graph.json").is_file():
-        raise FileNotFoundError(f"Missing rollout collision SceneAsset: {scene}")
-    return scene
-
-
-def validate_scene_alignment(physics_scene: Path, visual_scene: Path) -> None:
-    if physics_scene == visual_scene:
-        return
-    base, other = (
-        _load_json(path / "scene_graph.json") for path in (physics_scene, visual_scene)
-    )
-    if base["scene_id"] != other["scene_id"]:
-        raise ValueError("The visual reconstruction and rollout use different scene IDs")
-    frames = [
-        np.asarray(_load_json(path / "alignment.json")["T_local_world"])
-        for path in (physics_scene, visual_scene)
-    ]
-    if any(frame.shape != (4, 4) for frame in frames) or not np.allclose(*frames, rtol=0, atol=1e-7):
-        raise ValueError("The visual reconstruction and rollout use different metric alignment")
 
 
 def _matched_visual_scene(base_scene: Path, visual_run: Path) -> Path:
