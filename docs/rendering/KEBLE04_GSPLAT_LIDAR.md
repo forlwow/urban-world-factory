@@ -48,7 +48,8 @@ python -m wf.integrations.gsplat.run \
 ## 3. 安装并冒烟
 
 ```bash
-CUDA_VISIBLE_DEVICES=1 bash envs/gsplat/setup_4090_env.sh
+PIP_INDEX_URL=https://pypi.org/simple CUDA_VISIBLE_DEVICES=1 \
+  bash envs/gsplat/setup_4090_env.sh
 source scripts/env_workspace.sh
 
 python -m wf.integrations.gsplat.run \
@@ -56,6 +57,14 @@ python -m wf.integrations.gsplat.run \
 ```
 
 脚本使用独立的 Conda `gsplat` 环境，锁定 Python 3.10、PyTorch 2.4.0/cu124 和官方 gsplat 1.5.3 wheel，并在选定 GPU 上验证光栅化的前向及反向。服务器只有 GPU 0 可用时，两处都改为 `0`。冒烟使用短迭代、四分之一分辨率和 PSNR/SSIM，验证训练、两组权重导出与留出图评估。
+
+脚本先校验 wheel 的 SHA-256，再交给 pip 安装。GitHub Releases 返回空文件或无效内容时，会改用官方 Release Asset API。若服务器两条下载路径都失败，可从 [gsplat v1.5.3](https://github.com/nerfstudio-project/gsplat/releases/tag/v1.5.3) 下载 `gsplat-1.5.3+pt24cu124-cp310-cp310-linux_x86_64.whl`，复制到服务器并指定本地文件。
+
+```bash
+WF_GSPLAT_WHEEL="$PWD/gsplat-1.5.3+pt24cu124-cp310-cp310-linux_x86_64.whl" \
+  PIP_INDEX_URL=https://pypi.org/simple CUDA_VISIBLE_DEVICES=1 \
+  bash envs/gsplat/setup_4090_env.sh
+```
 
 ## 4. 正式训练并回放 26 秒
 
