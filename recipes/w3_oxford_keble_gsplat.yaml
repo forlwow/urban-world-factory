@@ -6,8 +6,13 @@ steps:
     op: native.prepare.oxford_mobile_lidar
     params:
       projection:
+        cloud_frame: lidar
+        min_depth_m: 0.5
+        max_depth_m: 20.0
+        filter_occluded: true
+        occlusion_radius_px: 6
         voxel_m: 0.06
-        max_seed_points: 100000
+        max_seed_points: 150000
         max_sync_ms: 60
         max_pose_ms: 35
         min_train_match: 0.8
@@ -15,10 +20,13 @@ steps:
     op: gsplat.reconstruct
     inputs_from: [prepare]
     params: &train
-      iterations: 15000
-      max_points: 500000
+      iterations: 30000
+      refine_stop_iter: 22500
+      depth_start_iter: 500
+      max_points: 1500000
       sh_degree: 3
-      resolution_scale: 0.5
+      resolution_scale: 1.0
+      depth_max_m: 20.0
       seed: 0
       lpips: true
       depth_weight: 0.0
@@ -27,7 +35,7 @@ steps:
     inputs_from: [prepare]
     params:
       <<: *train
-      depth_weight: 0.10
+      depth_weight: 0.05
   - id: rollout
     op: native.load.rollout
   - id: replay_a

@@ -48,13 +48,18 @@ def _capture_fixture(root: Path):
         assert cv2.imwrite(
             str(capture / "images" / name), np.full((32, 40, 3), color, dtype=np.uint8)
         )
-    points = np.array([[-0.4, 0, 3], [0.4, 0, 3], [0, 0.4, 2], [0, -0.4, 3], [0, 0, 2], [0, 0, 4]])
+    points_base = np.array(
+        [[-0.4, 0, 3], [0.4, 0, 3], [0, 0.4, 2], [0, -0.4, 3], [0, 0, 2], [0, 0, 4]],
+        dtype=np.float64,
+    )
+    # undist-clouds-image-synced.zip stores scans in the LiDAR frame (T_base_lidar = Rz(180 deg) + [0,0,0.124]).
+    points_lidar = np.column_stack((-points_base[:, 0], -points_base[:, 1], points_base[:, 2] - 0.124))
     cameras = {1: CameraModel(1, "PINHOLE", 40, 32, [25, 25, 20, 16])}
     for path, frames in (
         (nvs / "colmap" / "sparse" / "0", original),
         (capture / "colmap" / "sparse" / "0", exported),
     ):
-        _write_colmap_text(path, cameras, frames, points)
+        _write_colmap_text(path, cameras, frames, points_base)
     write_json(capture / "colmap" / "view_split.json", {"holdout": ["train_0002"]})
     alignment = {
         "T_local_world": local.tolist(),
@@ -69,7 +74,7 @@ def _capture_fixture(root: Path):
     gt_tum = root / "gt-tum.txt"
     gt_tum.write_text("1710257000.000000010 2 0 0 0 0 0 1\n1710257000.200000010 2.2 0 0 0 0 0 1\n")
     pcd = root / "one.pcd"
-    write_binary_pcd_xyz(pcd, points)
+    write_binary_pcd_xyz(pcd, points_lidar)
     archive = root / "sync.zip"
     with ZipFile(archive, "w") as z:
         for name in ("cloud_1710257000_000000010.pcd", "cloud_1710257000_200000010.pcd"):
@@ -83,8 +88,10 @@ def test_legacy_frame_map_and_pinhole_mobile_preparation(tmp_path):
     assert capture_frame_sources(capture, nvs, frames, alignment) == expected
     output = tmp_path / "prepared"
     summary = prepare_capture(capture, output, nvs, archive, gt_tum)
+    assert summary["cloud_frame"] == "lidar"
     assert summary["matched_train_frames"] == summary["holdout_frames"] == 1
     manifest = json.loads((output / "frames.json").read_text())
+    assert manifest["cloud_frame"] == "lidar"
     assert [(entry["split"], entry["timestamp_ns"]) for entry in manifest["frames"]] == [
         ("train", 1710257000050000010),
         ("holdout", 1710257000200000010),
@@ -95,7 +102,10 @@ def test_legacy_frame_map_and_pinhole_mobile_preparation(tmp_path):
     assert summary["exact_scan_train_frames"] == 0
     with np.load(output / row["depth"]) as target:
         pixel = np.all(target["pixels"] == (20, 16), axis=1)
-        assert target["depth_m"][pixel].tolist() == [2]
+        assert target["depth_m"][pixel].tolist() == pytest.approx([2.0], abs=1e-4)
+        # Verify 180-deg X/Y transform places base point (0, +0.4, 2) at v = 16 + 25*(0.4/2) = 21.
+        off_axis = np.all(target["pixels"] == (20, 21), axis=1)
+        assert target["depth_m"][off_axis].tolist() == pytest.approx([2.0], abs=1e-4)
     with np.load(output / "seeds.npz") as seeds:
         # The bright red holdout is excluded from initialization colors.
         assert np.all(seeds["rgb"][:, 1] > 200)
@@ -107,15 +117,35 @@ def test_pcd_timestamp_and_depth_use_integer_identity_and_nearest_return():
         "cloud_1710257000_128107882.pcd"
     )
     pixels, depth, indices = project_mobile_depth(
-        np.array([[0, 0, 4], [0, 0, 2], [0, 0, -1]]),
+        np.array([[0, 0, 4], [0, 0, 2], [0, 0, -1], [0, 0, 25]]),
         np.eye(4),
         [12, 12, 10, 8],
         20,
         16,
+        min_depth_m=0.5,
+        max_depth_m=20.0,
     )
     assert pixels.tolist() == [[10, 8]]
     assert depth.tolist() == [2]
     assert indices.tolist() == [1]
+
+
+def test_project_mobile_depth_filters_bracketed_background_bleed():
+    # Two near foreground hits at u=8 and u=12 (z=2 m) bracket a leaked far hit at u=10 (z=12 m).
+    # An unbracketed far opening at u=18 (z=12 m) must be preserved.
+    pts = np.array(
+        [
+            [-2 * 2 / 12, 0.0, 2.0],  # u=8, v=8, z=2
+            [2 * 2 / 12, 0.0, 2.0],  # u=12, v=8, z=2
+            [0.0, 0.0, 12.0],  # u=10, v=8, z=12 (bracketed bleed)
+            [8 * 12 / 12, 0.0, 12.0],  # u=18, v=8, z=12 (unbracketed opening)
+        ]
+    )
+    pixels, depth, _ = project_mobile_depth(
+        pts, np.eye(4), [12, 12, 10, 8], 20, 16, filter_occluded=True, occlusion_radius_px=4
+    )
+    assert pixels.tolist() == [[8, 8], [12, 8], [18, 8]]
+    assert depth.tolist() == pytest.approx([2.0, 2.0, 12.0])
 
 
 def test_cpu_recipe_and_resume(tmp_path, monkeypatch):

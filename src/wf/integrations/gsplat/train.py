@@ -112,12 +112,18 @@ def _photo_ssim(gt, prediction):
     return ssim(gt.permute(2, 0, 1)[None], prediction.permute(2, 0, 1)[None], data_range=1.0)
 
 
-def _depth_loss(depth, alpha, pixels, target):
+def _depth_loss(depth, alpha, pixels, target, max_depth_m: float = 20.0):
     u, v = pixels.T
+    valid = (target > 0.25) & (target <= max_depth_m)
+    if not torch.any(valid):
+        return depth.new_zeros(())
+    u, v, target = u[valid], v[valid], target[valid]
     confidence = alpha[0, v, u, 0]
-    estimate = depth[0, v, u]
-    residual = F.smooth_l1_loss(estimate, target, beta=0.1, reduction="none")
-    return (residual * confidence.detach() + 0.3 * (1 - confidence)).mean()
+    estimate = depth[0, v, u].clamp_min(0.1)
+    # Supervise in disparity (1/z) space so near-field ground geometry gets strong,
+    # well-conditioned gradients while distant returns cannot overpower RGB loss.
+    residual = F.smooth_l1_loss(1.0 / estimate, 1.0 / target, beta=0.05, reduction="none")
+    return (residual * confidence.detach() + 0.05 * (1.0 - confidence)).mean()
 
 
 @torch.no_grad()
@@ -155,13 +161,18 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
     iterations = int(params["iterations"])
     max_points = int(params["max_points"])
     depth_weight = float(params["depth_weight"])
+    depth_max_m = float(params.get("depth_max_m", 20.0))
+    refine_stop = int(params.get("refine_stop_iter", min(int(iterations * 0.75), 25_000)))
+    depth_start = int(params.get("depth_start_iter", min(500, iterations // 5)))
     degree = int(params["sh_degree"])
     scale = float(params["resolution_scale"])
     seed = int(params["seed"])
     if iterations <= 0 or max_points < 4 or not 0 <= degree <= 3 or not 0 < scale <= 1:
         raise ValueError("Invalid training budget, SH degree or resolution")
-    if not math.isfinite(depth_weight) or depth_weight < 0:
-        raise ValueError("depth_weight must be finite and nonnegative")
+    if not math.isfinite(depth_weight) or depth_weight < 0 or not math.isfinite(depth_max_m) or depth_max_m <= 0.25:
+        raise ValueError("depth_weight must be finite/nonnegative and depth_max_m must exceed 0.25 m")
+    if not 0 <= refine_stop <= iterations or not 0 <= depth_start < iterations:
+        raise ValueError("Invalid refine_stop_iter or depth_start_iter")
     train_ids = [i for i, entry in enumerate(entries) if entry["split"] == "train"]
     test_ids = [i for i, entry in enumerate(entries) if entry["split"] == "holdout"]
     if (
@@ -206,7 +217,7 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
     scheduler = torch.optim.lr_scheduler.ExponentialLR(
         optimizers["means"], gamma=0.01 ** (1 / iterations)
     )
-    strategy = MCMCStrategy(cap_max=max_points, refine_stop_iter=min(iterations, 25_000))
+    strategy = MCMCStrategy(cap_max=max_points, refine_stop_iter=refine_stop)
     strategy.check_sanity(splats, optimizers)
     state = strategy.initialize_state()
     order = np.empty(0, dtype=np.int64)
@@ -226,22 +237,27 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
         loss = rgb_loss + 0.01 * (
             splats["opacities"].sigmoid().mean() + splats["scales"].exp().mean()
         )
-        if depth_weight and len(target):
-            loss = loss + depth_weight * _depth_loss(values[..., 3], alpha, pixels, target)
+        d_loss = loss.new_zeros(())
+        if depth_weight and step >= depth_start and len(target):
+            d_loss = _depth_loss(values[..., 3], alpha, pixels, target, max_depth_m=depth_max_m)
+            loss = loss + depth_weight * d_loss
             supervised_steps += 1
         loss.backward()
         for optimizer in optimizers.values():
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
         scheduler.step()
-        strategy.step_post_backward(
-            splats, optimizers, state, step, info, lr=scheduler.get_last_lr()[0]
-        )
+        if step < refine_stop:
+            strategy.step_post_backward(
+                splats, optimizers, state, step, info, lr=scheduler.get_last_lr()[0]
+            )
         if step % 250 == 0 or step == iterations - 1:
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Nonfinite training loss at step {step}")
             print(
-                f"{step + 1}/{iterations} loss={float(loss.detach()):.5f} splats={len(splats['means'])}",
+                f"{step + 1}/{iterations} loss={float(loss.detach()):.5f} "
+                f"rgb={float(rgb_loss.detach()):.5f} depth={float(d_loss.detach()):.5f} "
+                f"splats={len(splats['means'])}",
                 flush=True,
             )
     if depth_weight and not supervised_steps:

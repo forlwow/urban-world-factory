@@ -15,9 +15,11 @@ from wf.core.artifacts import ArtifactKind, ArtifactMeta, ArtifactRecord
 from wf.core.registry import BaseOperator, ExecutionContext, OperatorSpec, register_op
 from wf.core.storage import write_json
 from wf.native.oxford_spires_ingest import (
+    _OXFORD_T_BASE_LIDAR_TQ,
     FrameRecord,
     _discover_nvs_root_and_load,
     _load_colmap_text,
+    _tq_xyzw_to_se3,
     extract_timestamp_and_cam,
     parse_pcd_xyz,
     read_tum_trajectory,
@@ -25,6 +27,7 @@ from wf.native.oxford_spires_ingest import (
 
 SYNC_ARCHIVE = "undist-clouds-image-synced.zip"
 _TIMESTAMP = re.compile(r"(?<!\d)(\d{9,11})[._](\d{1,9})(?!\d)")
+_T_BASE_LIDAR = _tq_xyzw_to_se3(_OXFORD_T_BASE_LIDAR_TQ)
 
 
 def timestamp_ns(name: str) -> int:
@@ -107,12 +110,53 @@ def nearest_index(stamps: np.ndarray, stamp: int | float) -> int:
     )
 
 
+def _filter_bracketed_occlusions(
+    u: np.ndarray, v: np.ndarray, depth: np.ndarray, width: int, height: int, radius: int = 6
+) -> np.ndarray:
+    """Reject background points bleeding through gaps between nearer foreground hits."""
+    if not len(depth) or radius <= 0:
+        return np.ones(len(depth), dtype=bool)
+    grid = np.full((height, width), np.inf, dtype=np.float32)
+    grid[v, u] = depth
+    pad = np.pad(grid, radius, constant_values=np.inf)
+    left = np.minimum.reduce(
+        [pad[radius : radius + height, radius - k : radius - k + width] for k in range(1, radius + 1)]
+    )
+    right = np.minimum.reduce(
+        [pad[radius : radius + height, radius + k : radius + k + width] for k in range(1, radius + 1)]
+    )
+    up = np.minimum.reduce(
+        [pad[radius - k : radius - k + height, radius : radius + width] for k in range(1, radius + 1)]
+    )
+    down = np.minimum.reduce(
+        [pad[radius + k : radius + k + height, radius : radius + width] for k in range(1, radius + 1)]
+    )
+    limit = (depth - 0.35) / 1.15
+    bracketed = (
+        ((left[v, u] < limit) & (right[v, u] < limit))
+        | ((up[v, u] < limit) & (down[v, u] < limit))
+    )
+    return ~bracketed
+
+
 def project_mobile_depth(
-    world: np.ndarray, c2w: np.ndarray, intr: list[float], width: int, height: int
+    world: np.ndarray,
+    c2w: np.ndarray,
+    intr: list[float],
+    width: int,
+    height: int,
+    *,
+    min_depth_m: float = 0.25,
+    max_depth_m: float | None = None,
+    filter_occluded: bool = False,
+    occlusion_radius_px: int = 6,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return nearest observed axial depth and source point index per occupied pixel."""
     camera = (world - c2w[:3, 3]) @ c2w[:3, :3]
-    positive = np.flatnonzero(camera[:, 2] > 0.25)
+    in_range = camera[:, 2] > min_depth_m
+    if max_depth_m is not None:
+        in_range &= camera[:, 2] <= max_depth_m
+    positive = np.flatnonzero(in_range)
     fx, fy, cx, cy = intr
     xyz = camera[positive]
     u = np.rint(fx * xyz[:, 0] / xyz[:, 2] + cx).astype(np.int64)
@@ -124,11 +168,14 @@ def project_mobile_depth(
     order = np.lexsort((z, linear))
     pixels, first = np.unique(linear[order], return_index=True)
     selected = order[first]
-    return (
-        np.column_stack((pixels % width, pixels // width)).astype(np.int32),
-        z[selected].astype(np.float32),
-        positive[inside][selected],
-    )
+    px_u = (pixels % width).astype(np.int32)
+    px_v = (pixels // width).astype(np.int32)
+    depths = z[selected].astype(np.float32)
+    indices = positive[inside][selected]
+    if filter_occluded and len(depths):
+        keep = _filter_bracketed_occlusions(px_u, px_v, depths, width, height, occlusion_radius_px)
+        px_u, px_v, depths, indices = px_u[keep], px_v[keep], depths[keep], indices[keep]
+    return np.column_stack((px_u, px_v)), depths, indices
 
 
 def voxel_indices(points: np.ndarray, voxel_m: float) -> np.ndarray:
@@ -159,21 +206,33 @@ def prepare_capture(
     cloud_zip: Path,
     gt_tum: Path,
     *,
+    cloud_frame: str = "lidar",
+    min_depth_m: float = 0.5,
+    max_depth_m: float = 20.0,
+    filter_occluded: bool = True,
+    occlusion_radius_px: int = 6,
     voxel_m: float = 0.06,
-    max_seed_points: int = 100_000,
+    max_seed_points: int = 150_000,
     max_sync_ms: float = 60,
     max_pose_ms: float = 35,
     min_train_match: float = 0.8,
 ) -> dict[str, Any]:
     import cv2
 
+    if cloud_frame not in ("lidar", "base"):
+        raise ValueError(f"Unsupported Oxford cloud_frame '{cloud_frame}'; expected 'lidar' or 'base'")
     if (
-        not all(math.isfinite(x) and x > 0 for x in (voxel_m, max_sync_ms, max_pose_ms))
+        not all(
+            math.isfinite(x) and x > 0
+            for x in (voxel_m, max_sync_ms, max_pose_ms, min_depth_m, max_depth_m)
+        )
+        or min_depth_m >= max_depth_m
         or not 0 < min_train_match <= 1
         or max_seed_points < 4
+        or occlusion_radius_px < 0
     ):
         raise ValueError(
-            "Expected positive voxel/timing settings, enough seeds and a match fraction in (0, 1]"
+            "Expected valid depth bounds, positive voxel/timing settings, enough seeds and match fraction in (0, 1]"
         )
     colmap = _load_colmap_text(capture / "colmap" / "sparse" / "0")
     if colmap is None:
@@ -252,11 +311,20 @@ def prepare_capture(
                 continue
 
             member = members[scan_stamp]
-            base = parse_pcd_xyz(archive.read(member), member)
+            scan = parse_pcd_xyz(archive.read(member), member)
+            base = scan @ _T_BASE_LIDAR[:3, :3].T + _T_BASE_LIDAR[:3, 3] if cloud_frame == "lidar" else scan
             tls_world = base @ rotations[pose_index].T + positions[pose_index]
             world = tls_world @ local[:3, :3].T + local[:3, 3]
             pixels, depths, indices = project_mobile_depth(
-                world, frame.c2w_opencv, camera.params, camera.width, camera.height
+                world,
+                frame.c2w_opencv,
+                camera.params,
+                camera.width,
+                camera.height,
+                min_depth_m=min_depth_m,
+                max_depth_m=max_depth_m,
+                filter_occluded=filter_occluded,
+                occlusion_radius_px=occlusion_radius_px,
             )
             if not len(depths):
                 continue
@@ -288,6 +356,10 @@ def prepare_capture(
     train_count = sum(counts["train"] for counts in by_camera.values())
     matched = sum(counts["train_matched"] for counts in by_camera.values())
     stats = dict(
+        cloud_frame=cloud_frame,
+        min_depth_m=min_depth_m,
+        max_depth_m=max_depth_m,
+        filter_occluded=filter_occluded,
         train_frames=train_count,
         holdout_frames=len(holdout),
         matched_train_frames=matched,
@@ -319,6 +391,7 @@ def prepare_capture(
         {
             "image_root": str((capture / "images").resolve()),
             "depth_mode": "camera_z_m",
+            "cloud_frame": cloud_frame,
             "frames": frame_entries,
         },
     )

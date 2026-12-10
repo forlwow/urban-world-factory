@@ -148,7 +148,13 @@ def main() -> None:
                 params = steps[name].params
                 params["run_id"] = args.run_id
                 if args.smoke:
-                    params.update(iterations=20, resolution_scale=0.25, lpips=False)
+                    params.update(
+                        iterations=20,
+                        refine_stop_iter=15,
+                        depth_start_iter=4,
+                        resolution_scale=0.25,
+                        lpips=False,
+                    )
                 if args.skip_lpips:
                     params["lpips"] = False
             rollout = None

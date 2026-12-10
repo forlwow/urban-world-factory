@@ -82,7 +82,7 @@ python -m wf.integrations.gsplat.run \
 
 也可用 `--rollout-dir <01_artifacts/episodes/sim_raw/工件目录>` 直接指定工件。暂时只训练时省略 rollout 参数，随后用同一个 run ID 加 rollout 参数与 `--resume`，会复用已完成的准备和训练。`--resume` 的粒度是已完成的阶段，训练中途退出时会重训该组。
 
-正式配方每组 15,000 步，默认一半分辨率，MCMC 高斯上限 50 万。两组固定种子和视角划分。默认评估 LPIPS，首次使用会下载 AlexNet 权重。离线服务器可预先运行下面的命令，或用 `--skip-lpips` 运行只含 PSNR/SSIM 的评估。
+`undist-clouds-image-synced.zip` 为雷达坐标系（`cloud_frame: lidar`），预处理会先通过官方 `T_base_lidar`（绕 Z 轴 180° + Z 平移 0.124 m）转到 `base` 系后再乘 `gt-tum.txt`，并对 `0.5–20 m` 深度做夹逼防穿透过滤。正式配方每组 30,000 步、全分辨率（`resolution_scale: 1.0`）、MCMC 高斯上限 150 万，第 22,500 步停止增点与位置噪声注入以留出精调冷却期。B 组在视差空间（`1/z`）监督深度（`depth_weight: 0.05`）。两组固定种子和视角划分。默认评估 LPIPS，首次使用会下载 AlexNet 权重。离线服务器可预先运行下面的命令，或用 `--skip-lpips` 运行只含 PSNR/SSIM 的评估。
 
 ```bash
 conda run -n gsplat python -c 'import lpips; lpips.LPIPS(net="alex")'
