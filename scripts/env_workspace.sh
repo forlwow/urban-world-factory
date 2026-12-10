@@ -20,6 +20,9 @@ if command -v conda >/dev/null 2>&1; then
   if echo "${_WF_CONDA_ENVS}" | grep -qx "gs2d"; then
     export WF_ENV_CMD_GS2D="${WF_ENV_CMD_GS2D:-conda run --no-capture-output -n gs2d python}"
   fi
+  if echo "${_WF_CONDA_ENVS}" | grep -qx "gsplat"; then
+    export WF_ENV_CMD_GSPLAT="${WF_ENV_CMD_GSPLAT:-conda run --no-capture-output -n gsplat python}"
+  fi
   if echo "${_WF_CONDA_ENVS}" | grep -qx "isaac_s10"; then
     export WF_ENV_CMD_DEEPROBOTICS_S10="${WF_ENV_CMD_DEEPROBOTICS_S10:-conda run --no-capture-output -n isaac_s10 python}"
   fi

@@ -51,7 +51,11 @@ def read_pcd_xyz(path: Path) -> np.ndarray:
         arr = np.load(path)
         return np.asarray(arr[:, :3], dtype=np.float32)
 
-    raw = path.read_bytes()
+    return parse_pcd_xyz(path.read_bytes(), path.name)
+
+
+def parse_pcd_xyz(raw: bytes, name: str) -> np.ndarray:
+    """Parse a PCD from disk or a single member of a dataset archive."""
     header_lines: list[str] = []
     pos = 0
     while pos < len(raw):
@@ -109,7 +113,7 @@ def read_pcd_xyz(path: Path) -> np.ndarray:
         pts = np.column_stack([buf["x"], buf["y"], buf["z"]]).astype(np.float32)
     else:
         raise NotImplementedError(
-            f"PCD DATA mode '{data_mode}' in {path.name} is not supported by the built-in reader. "
+            f"PCD DATA mode '{data_mode}' in {name} is not supported by the built-in reader. "
             "Convert to binary/ascii PCD (e.g., via open3d) or .npy first."
         )
 
@@ -1592,6 +1596,10 @@ class OxfordSpiresIngestOp(BaseOperator):
         align_info["camera_bounding_radius_m"] = round(cam_radius_m, 4)
         align_info["camera_height_above_ground_m"] = round(cam_height_med_m, 4)
         write_json(out_dir / "splits.json", splits)
+        write_json(out_dir / "frame_sources.json", {
+            exported.rel_path: source.rel_path
+            for exported, source in zip(out_frames, selected, strict=True)
+        })
         write_json(out_dir / "alignment.json", align_info)
 
         meta = ArtifactMeta(

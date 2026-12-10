@@ -1,0 +1,58 @@
+# Bind local inputs using: python -m wf.integrations.gsplat.run --help
+name: w3_oxford_keble_gsplat
+description: Oxford Keble 04 static gsplat with a controlled mobile LiDAR depth A/B.
+steps:
+  - id: prepare
+    op: native.prepare.oxford_mobile_lidar
+    params:
+      projection:
+        cloud_frame: lidar
+        min_depth_m: 0.5
+        max_depth_m: 20.0
+        filter_occluded: true
+        occlusion_radius_px: 6
+        voxel_m: 0.04
+        max_seed_points: 300000
+        max_sync_ms: 60
+        max_pose_ms: 35
+        min_train_match: 0.8
+  - id: train_a
+    op: gsplat.reconstruct
+    inputs_from: [prepare]
+    params: &train
+      iterations: 30000
+      refine_stop_iter: 22500
+      depth_start_iter: 500
+      depth_stop_iter: 22500
+      max_points: 2500000
+      sh_degree: 3
+      resolution_scale: 1.0
+      background: white
+      rasterize_mode: antialiased
+      exposure_comp: true
+      depth_max_m: 15.0
+      seed: 0
+      lpips: true
+      depth_weight: 0.0
+  - id: train_b
+    op: gsplat.reconstruct
+    inputs_from: [prepare]
+    params:
+      <<: *train
+      depth_weight: 0.02
+  - id: rollout
+    op: native.load.rollout
+  - id: replay_a
+    op: gsplat.replay
+    inputs_from: [train_a, rollout]
+    params: &replay
+      cameras: [cam_front, third_person]
+      depth_bias_m: 0.02
+      ground_texture: true
+      ground_range_m: 10.0
+      ground_texel_m: 0.02
+      ground_photo_weight: 1.0
+  - id: replay_b
+    op: gsplat.replay
+    inputs_from: [train_b, rollout]
+    params: *replay

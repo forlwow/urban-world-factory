@@ -7,6 +7,9 @@ Hugging Face:
   2. ``reconstruction_benchmark/2024-03-12-keble-college-04/gt_cloud_merged.pcd``
   3. ``sequences/2024-03-12-keble-college-04/processed/trajectory/gt-tum.txt`` (centimetre-accurate TLS-frame GT trajectory for Sim(3) metric alignment)
 
+With --mobile-lidar, fetches the image-synchronized mobile PCDs and reference
+range PNGs. The preparation stage reads mobile PCDs directly from the ZIP.
+
 Supports HTTP Range resume and ``HF_ENDPOINT`` mirror override (e.g.,
 ``export HF_ENDPOINT=https://hf-mirror.com``).
 """
@@ -25,6 +28,13 @@ DEFAULT_FILES: dict[str, str] = {
     "nvs_keble_04.zip": "novel_view_synthesis_benchmark/training_data/nvs_keble_04.zip",
     "gt_cloud_merged.pcd": "reconstruction_benchmark/2024-03-12-keble-college-04/gt_cloud_merged.pcd",
     "gt-tum.txt": "sequences/2024-03-12-keble-college-04/processed/trajectory/gt-tum.txt",
+}
+
+MOBILE_LIDAR_REVISION = "3ec40ae603cdabd68ddb9f2c574550791cbb561a"
+MOBILE_LIDAR_PREFIX = "sequences/2024-03-12-keble-college-04/processed"
+MOBILE_LIDAR_FILES = {
+    "undist-clouds-image-synced.zip": "lidar-undistortion/undist-clouds-image-synced.zip",
+    "depths_euc.zip": "lidar-depths/depths_euc.zip",
 }
 
 
@@ -134,6 +144,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional Hugging Face mirror base URL (default: $HF_ENDPOINT or https://huggingface.co).",
     )
     parser.add_argument(
+        "--mobile-lidar", action="store_true",
+        help="Also download the two mobile LiDAR archives into mobile_lidar/ (about 7.3 GB).",
+    )
+    parser.add_argument(
         "--no-extract",
         action="store_true",
         help="Only download archives without unzipping nvs_keble_04.zip.",
@@ -154,10 +168,28 @@ def main(argv: list[str] | None = None) -> int:
             continue
         download_with_resume(url, dest)
 
+    if args.mobile_lidar:
+        for local_name, path in MOBILE_LIDAR_FILES.items():
+            url = build_hf_resolve_url(
+                f"{MOBILE_LIDAR_PREFIX}/{path}", hf_endpoint=args.hf_endpoint,
+                revision=MOBILE_LIDAR_REVISION,
+            )
+            mobile_dir = out_dir / "mobile_lidar"
+            dest = mobile_dir / local_name
+            existing_hf_path = mobile_dir / MOBILE_LIDAR_PREFIX / path
+            if existing_hf_path.is_file() and not dest.is_file():
+                dest = existing_hf_path
+            if args.dry_run:
+                print(f"[DRY-RUN] {url} -> {dest}")
+            else:
+                download_with_resume(url, dest)
+
     if not args.dry_run and not args.no_extract:
         extract_zip(out_dir / "nvs_keble_04.zip", out_dir / "nvs_keble_04")
 
-    if not args.dry_run:
+    if args.mobile_lidar and not args.dry_run:
+        print("3DGS workflow: docs/rendering/KEBLE04_GSPLAT_LIDAR.md")
+    elif not args.dry_run:
         print("\nNext step (CPU ingest + TLS terrain prep):")
         print(f"  export OXFORD_KEBLE04_DIR={out_dir}")
         print("  wf run recipes/w3_oxford_keble_cpu_sim.yaml --run-id W03_keble04_tls_cpu")

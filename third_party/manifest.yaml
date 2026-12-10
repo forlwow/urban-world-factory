@@ -42,6 +42,14 @@ repositories:
     integration: gs2d
     description: 2D Gaussian Splatting for geometry-accurate micro-terrain collision mesh.
 
+  gsplat:
+    url: https://github.com/nerfstudio-project/gsplat.git
+    ref: 937e29912570c372bed6747a5c9bf85fed877bae
+    recursive: true
+    tier: 1_no_edit
+    integration: gsplat
+    description: gsplat v1.5.3 CUDA rasterization, MCMC densification, and PLY export.
+
   pgsr:
     url: https://github.com/zju3dv/PGSR.git
     ref: main

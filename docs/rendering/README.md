@@ -12,6 +12,8 @@
 - 4090 运行命令与消融步骤详见 [`../SERVER_SINGLE_GPU_GUIDE.md`](../SERVER_SINGLE_GPU_GUIDE.md)。
 
 ### 2. 下一阶段目标：**3DGS + LiDAR**（直接匹配 S10 Pro 采集器）
+
+Keble 04 的同步移动 LiDAR 下载、A/B 训练和回放命令见 [3DGS + LiDAR 运行手册](KEBLE04_GSPLAT_LIDAR.md)。
 - **动机**：云深处 Lynx S10 Pro 实机标配 **四向广角相机 + 前后双多线 LiDAR + IMU**，切向 **3DGS + LiDAR**（高密度雷达点云初始化与几何先验 + 3DGS 快速高质量渲染）能与真机采集器天然对齐，同时规避纯单视角/稀疏视角 2DGS 在远楼和草地边界的拖影退化。
 - **拟对接接口（遵循「一库一舱」规范 [`../CONVENTIONS.md`](../CONVENTIONS.md)）**：
   - **输入（`RawCapture`）**：由真机采集线（[`../capture/README.md`](../capture/README.md)）或公开数据集经 LiDAR SLAM（如 `lightning-lm-deep-robotics`）生成的无漂移米制点云 + 标定去畸变后的四目图像与精确 6-DoF 位姿。

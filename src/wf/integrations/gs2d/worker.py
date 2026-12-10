@@ -30,6 +30,8 @@ from wf.core.artifacts import (
 from wf.core.storage import DataRootManager, write_json
 from wf.integrations.gs2d.ground import load_ground_height
 from wf.integrations.gs2d.rgb_supervision import rgb_edge_fraction
+from wf.native.render_geometry import robot_visibility_mask as robot_visibility_mask
+from wf.native.render_geometry import zbuffer_composite_frame as zbuffer_composite_frame
 from wf.native.terrain_hfield import build_hfield_and_boxes_from_cloud
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -38,68 +40,6 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 # =============================================================================
 # Pure-NumPy Geometry & Z-Buffer Compositing Helpers (CPU-testable)
 # =============================================================================
-
-def zbuffer_composite_frame(
-    fg_rgb: np.ndarray,
-    fg_depth: np.ndarray,
-    bg_rgb: np.ndarray,
-    bg_depth: np.ndarray | None = None,
-    min_fg_depth_m: float = 0.05,
-    max_fg_depth_m: float = 45.0,
-    depth_bias_m: float = 0.02,
-    bg_alpha: np.ndarray | None = None,
-    min_bg_alpha: float = 0.5,
-) -> np.ndarray:
-    """Composite a MuJoCo robot-only foreground pass onto a 2DGS background using metric depth.
-
-    Args:
-        fg_rgb: ``[H, W, 3]`` uint8 robot-only RGB from MuJoCo (``geomgroup[2]``).
-        fg_depth: ``[H, W]`` float metric depth of the robot pass (background >= 50 m).
-        bg_rgb: ``[H, W, 3]`` uint8 2DGS rendered background RGB at the identical pose & K.
-        bg_depth: Optional ``[H, W]`` float 2DGS rendered metric depth. If omitted,
-            all valid robot foreground pixels occlude the background.
-        min_fg_depth_m: Near clip for valid robot pixels.
-        max_fg_depth_m: Far clip separating robot silhouette from empty MuJoCo background.
-        depth_bias_m: Small tolerance so wheels touching the ground are never z-fought out.
-        bg_alpha: Optional ``[H, W]`` float 2DGS accumulated opacity in ``[0, 1]``. When
-            provided, translucent floaters/sky (``alpha < min_bg_alpha``) cannot occlude the robot.
-        min_bg_alpha: Minimum 2DGS background opacity required to occlude the foreground robot.
-
-    Returns:
-        ``[H, W, 3]`` uint8 composited RGB frame.
-    """
-    fg_rgb = np.asarray(fg_rgb, dtype=np.uint8)
-    bg_rgb = np.asarray(bg_rgb, dtype=np.uint8)
-    fg_wins = robot_visibility_mask(
-        fg_depth, bg_depth, min_fg_depth_m, max_fg_depth_m, depth_bias_m, bg_alpha, min_bg_alpha
-    )
-    out = bg_rgb.copy()
-    out[fg_wins] = fg_rgb[fg_wins]
-    return out
-
-
-def robot_visibility_mask(
-    fg_depth: np.ndarray,
-    bg_depth: np.ndarray | None = None,
-    min_fg_depth_m: float = 0.05,
-    max_fg_depth_m: float = 45.0,
-    depth_bias_m: float = 0.02,
-    bg_alpha: np.ndarray | None = None,
-    min_bg_alpha: float = 0.5,
-) -> np.ndarray:
-    """Return the robot pixels selected by the compositor's depth rule."""
-    fg_d = np.asarray(fg_depth, dtype=np.float32)
-
-    valid_fg = np.isfinite(fg_d) & (fg_d > min_fg_depth_m) & (fg_d < max_fg_depth_m)
-    if bg_depth is None:
-        return valid_fg
-    bg_d = np.asarray(bg_depth, dtype=np.float32)
-    bg_valid = np.isfinite(bg_d) & (bg_d > 0.05)
-    if bg_alpha is not None:
-        bg_a = np.asarray(bg_alpha, dtype=np.float32)
-        bg_valid &= np.isfinite(bg_a) & (bg_a >= min_bg_alpha)
-    return valid_fg & ((~bg_valid) | (fg_d <= bg_d + depth_bias_m))
-
 
 def build_s10_low_altitude_audit_poses(
     bounds_xy: list[float],
