@@ -14,12 +14,90 @@ import numpy as np
 from wf.core.storage import write_json
 from wf.native.oxford_spires_lidar import load_json, project_mobile_depth
 from wf.native.render_geometry import (
+    GroundSurface,
+    intersect_ground_surface,
     load_ground_surface,
     robot_visibility_mask,
     zbuffer_composite_frame,
 )
 
 _CAMERAS = ("cam_front", "cam_back", "cam_left", "cam_right", "third_person")
+_SPLAT_KEYS = ("means", "scales", "quats", "opacities", "sh0", "shN")
+
+
+def _apply_ground_texture(
+    rgb: np.ndarray,
+    gs_depth: np.ndarray,
+    gs_alpha: np.ndarray,
+    c2w: np.ndarray,
+    intrinsics: dict[str, float],
+    ground: GroundSurface,
+    texture,
+    *,
+    ground_range_m: float = 10.0,
+    photo_weight: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Blend calibrated photo ground texture onto unobstructed TLS ground pixels."""
+    height, width = rgb.shape[:2]
+    g_depth, g_hit = intersect_ground_surface(
+        ground, c2w, intrinsics, width, height, max_depth_m=ground_range_m
+    )
+    if not np.any(g_hit):
+        return rgb, gs_depth, gs_alpha
+    photo_rgb, covered = texture.project(g_depth, g_hit, c2w, intrinsics)
+    if not np.any(covered):
+        return rgb, gs_depth, gs_alpha
+
+    # Do not paint ground texture over genuine vertical obstacles (walls/curbs/shrubs).
+    y, x = np.nonzero(covered)
+    gs_d = gs_depth[y, x]
+    gs_a = gs_alpha[y, x]
+    gd = g_depth[y, x]
+    closer = (gs_a >= 0.5) & np.isfinite(gs_d) & (gs_d > 0.1) & (gs_d < gd - 0.15)
+    keep = np.ones(len(y), dtype=bool)
+    if np.any(closer):
+        cy, cx, cd = y[closer], x[closer], gs_d[closer]
+        dx = (cx + 0.5 - intrinsics["cx"]) / intrinsics["fx"]
+        dy = (cy + 0.5 - intrinsics["cy"]) / intrinsics["fy"]
+        ray = np.column_stack((dx, dy, np.ones_like(dx)))
+        pts = (ray @ c2w[:3, :3].T) * cd[:, None] + c2w[:3, 3]
+        h_above = pts[:, 2] - ground.height_at(pts[:, :2])
+        is_obstacle = (~np.isfinite(h_above)) | (h_above > 0.22)
+        keep[closer] = ~is_obstacle
+
+    if not np.any(keep):
+        return rgb, gs_depth, gs_alpha
+    y, x, gd = y[keep], x[keep], gd[keep]
+    fade = np.clip((ground_range_m - gd) / 1.5, 0.0, 1.0)
+    weight = (photo_weight * fade)[:, None]
+    out_rgb = rgb.copy()
+    out_rgb[y, x] = np.rint(
+        (1.0 - weight) * rgb[y, x].astype(np.float32) + weight * photo_rgb[y, x].astype(np.float32)
+    ).astype(np.uint8)
+    out_depth = gs_depth.copy()
+    out_alpha = gs_alpha.copy()
+    strong = weight[:, 0] >= 0.5
+    out_depth[y[strong], x[strong]] = gd[strong]
+    out_alpha[y[strong], x[strong]] = np.maximum(out_alpha[y[strong], x[strong]], 0.99)
+    return out_rgb, out_depth, out_alpha
+
+
+def _resolve_photo_capture(scene: Path, tls_capture: Path) -> Path:
+    """Prefer the calibrated pinhole RawCapture that trained the visual scene (e.g. side_ab 257 views)."""
+    artifacts_raw = tls_capture.parent
+    scene_meta = scene / "artifact.json"
+    if scene_meta.is_file():
+        for parent_id in load_json(scene_meta).get("parent_artifacts", []):
+            prep = artifacts_raw / parent_id
+            prep_meta = prep / "artifact.json"
+            if prep_meta.is_file():
+                for grand_id in load_json(prep_meta).get("parent_artifacts", []):
+                    cand = artifacts_raw / grand_id
+                    if (cand / "colmap" / "sparse" / "0").is_dir() and (
+                        cand / "tls" / "cropped_local.npy"
+                    ).is_file():
+                        return cand
+    return tls_capture
 
 
 def _measure(depth, alpha, pixels, target, ground_hits, fg_depth, depth_bias_m):
@@ -74,10 +152,15 @@ def render_episode(
     render_frame: Callable,
     cameras: tuple[str, ...],
     tls_points: np.ndarray,
-    ground,
+    ground: GroundSurface,
     depth_bias_m: float,
+    *,
+    ground_texture=None,
+    ground_texture_stats: dict | None = None,
+    ground_range_m: float = 10.0,
+    ground_photo_weight: float = 1.0,
 ) -> dict:
-    """Stream raw backgrounds, depth, and third-person composite to disk."""
+    """Stream raw backgrounds, depth, and third-person composite (plus optional ground texture) to disk."""
     output.mkdir(parents=True, exist_ok=True)
     meta = load_json(episode / "meta.json")
     intrinsics = meta["extra"]["camera_intrinsics"]
@@ -87,6 +170,7 @@ def render_episode(
     paths = {name: output / f"{name}_background.mp4" for name in cameras}
     composite = output / "third_person_composited.mp4"
     side_by_side = output / "sync_demo.mp4"
+    side_by_side_tex = output / "sync_demo_textured.mp4"
     with ExitStack() as stack:
         source = stack.enter_context(h5py.File(episode / "telemetry.h5", "r"))
         timestamps = source["timestamps"][:]
@@ -102,7 +186,7 @@ def render_episode(
             name: stack.enter_context(imageio.get_writer(str(path), **video_args))
             for name, path in paths.items()
         }
-        fg_depths, reader, merged_writer, sync_writer = None, None, None, None
+        fg_depths, reader, merged_writer, sync_writer, sync_tex_writer = None, None, None, None, None
         if "third_person" in cameras:
             fg_depths = source["sensors/fg_depth_third_person"]
             if len(fg_depths) != len(timestamps):
@@ -115,6 +199,10 @@ def render_episode(
                 sync_writer = stack.enter_context(
                     imageio.get_writer(str(side_by_side), **video_args)
                 )
+                if ground_texture is not None:
+                    sync_tex_writer = stack.enter_context(
+                        imageio.get_writer(str(side_by_side_tex), **video_args)
+                    )
         poses = {}
         for camera in cameras:
             poses[camera] = source[f"cameras/{camera}_c2w"]
@@ -133,6 +221,7 @@ def render_episode(
                 )
         for index, timestamp in enumerate(timestamps):
             merged_rgb, front_rgb = None, None
+            merged_tex_rgb, front_tex_rgb = None, None
             for camera in cameras:
                 k = intrinsics[camera]
                 width, height = int(k["width"]), int(k["height"])
@@ -146,7 +235,7 @@ def render_episode(
                 fg_depth = (
                     fg_depths[index] if camera == "third_person" and fg_depths is not None else None
                 )
-                # TLS references use the same camera matrix as the visual renderer.
+                # TLS references use the same camera matrix as the visual renderer (always raw 3DGS).
                 pixels, reference, tls_indices = project_mobile_depth(
                     tls_points, c2w, intr, width, height
                 )
@@ -175,6 +264,19 @@ def render_episode(
                     )
                     + "\n"
                 )
+                tex_rgb, tex_depth, tex_alpha = rgb, depth, alpha
+                if ground_texture is not None and camera in ("third_person", "cam_front"):
+                    tex_rgb, tex_depth, tex_alpha = _apply_ground_texture(
+                        rgb,
+                        depth,
+                        alpha,
+                        c2w,
+                        k,
+                        ground,
+                        ground_texture,
+                        ground_range_m=ground_range_m,
+                        photo_weight=ground_photo_weight,
+                    )
                 if fg_depth is not None:
                     fg_rgb = np.asarray(reader.get_next_data())
                     if fg_rgb.shape != rgb.shape or fg_depth.shape != depth.shape:
@@ -190,12 +292,26 @@ def render_episode(
                         bg_alpha=alpha,
                     )
                     merged_writer.append_data(np.ascontiguousarray(merged_rgb))
+                    if sync_tex_writer is not None:
+                        merged_tex_rgb = zbuffer_composite_frame(
+                            fg_rgb,
+                            fg_depth,
+                            tex_rgb,
+                            tex_depth,
+                            depth_bias_m=depth_bias_m,
+                            bg_alpha=tex_alpha,
+                        )
                 elif camera == "cam_front":
                     front_rgb = rgb
+                    front_tex_rgb = tex_rgb
             if sync_writer is not None:
                 # The archived Keble rollout records identical dimensions for these cameras.
                 sync_writer.append_data(
                     np.ascontiguousarray(np.concatenate((merged_rgb, front_rgb), axis=1))
+                )
+            if sync_tex_writer is not None:
+                sync_tex_writer.append_data(
+                    np.ascontiguousarray(np.concatenate((merged_tex_rgb, front_tex_rgb), axis=1))
                 )
         if reader is not None and reader.count_frames() != len(timestamps):
             raise ValueError(f"Foreground video frame count differs from telemetry in {episode}")
@@ -205,11 +321,14 @@ def render_episode(
         videos.append(composite.name)
         if "cam_front" in cameras:
             videos.append(side_by_side.name)
+            if ground_texture is not None:
+                videos.append(side_by_side_tex.name)
     result = {
         "frames": len(timestamps),
         "fps": fps,
         "videos": videos,
         "views": {camera: _summary(totals[camera], histograms[camera]) for camera in cameras},
+        **({"ground_texture": ground_texture_stats} if ground_texture_stats else {}),
     }
     write_json(output / "summary.json", result)
     return result
@@ -218,7 +337,7 @@ def render_episode(
 def replay(scene: Path, rollout: Path, tls_scene: Path, output: Path, params: dict) -> dict:
     import torch
 
-    from wf.integrations.gsplat.train import camera_matrix, render
+    from wf.integrations.gsplat.train import camera_matrix, composite_background, render
 
     cameras = tuple(params["cameras"])
     if (
@@ -235,10 +354,14 @@ def replay(scene: Path, rollout: Path, tls_scene: Path, output: Path, params: di
     with np.load(scene / "visual" / "checkpoint.npz", allow_pickle=False) as model:
         splats = {
             name: torch.from_numpy(model[name]).to("cuda")
-            for name in model.files
-            if name != "sh_degree"
+            for name in _SPLAT_KEYS
+            if name in model.files
         }
         degree = int(model["sh_degree"].item())
+        background = str(model["background"].item()) if "background" in model.files else "black"
+        rasterize_mode = (
+            str(model["rasterize_mode"].item()) if "rasterize_mode" in model.files else "classic"
+        )
     graph = load_json(tls_scene / "scene_graph.json")
     capture = Path(graph["extra"]["raw_capture_dir"])
     if not capture.is_dir():
@@ -247,12 +370,27 @@ def replay(scene: Path, rollout: Path, tls_scene: Path, output: Path, params: di
     terrain = tls_scene / graph["extra"]["terrain_spec_relpath"]
     ground = load_ground_surface(terrain.parent, load_json(terrain))
 
+    ground_texture, ground_texture_stats = None, None
+    ground_range_m = float(params.get("ground_range_m", 10.0))
+    ground_photo_weight = float(params.get("ground_photo_weight", 1.0))
+    if params.get("ground_texture", False):
+        from wf.integrations.gs2d.ground_texture import build_ground_texture
+
+        photo_capture = _resolve_photo_capture(scene, capture)
+        ground_texture, ground_texture_stats = build_ground_texture(
+            photo_capture, ground, texel_size_m=float(params.get("ground_texel_m", 0.02))
+        )
+        ground_texture_stats["raw_capture_dir"] = str(photo_capture)
+
     @torch.no_grad()
     def render_frame(c2w, intr, width, height):
         pose = torch.as_tensor(c2w, dtype=torch.float32, device="cuda")
         matrix = torch.tensor(camera_matrix(intr), dtype=torch.float32, device="cuda")
-        values, alphas, _ = render(splats, pose, matrix, width, height, degree)
-        rgb = (values[0, ..., :3].clamp(0, 1) * 255).round().byte().cpu().numpy()
+        values, alphas, _ = render(
+            splats, pose, matrix, width, height, degree, rasterize_mode=rasterize_mode
+        )
+        rgb_t = composite_background(values[0, ..., :3], alphas[0], background, eval_mode=True)
+        rgb = (rgb_t.clamp(0, 1) * 255).round().byte().cpu().numpy()
         return rgb, values[0, ..., 3].cpu().numpy(), alphas[0, ..., 0].cpu().numpy()
 
     episodes = sorted(path for path in rollout.glob("ep_*") if (path / "telemetry.h5").is_file())
@@ -267,6 +405,10 @@ def replay(scene: Path, rollout: Path, tls_scene: Path, output: Path, params: di
             tls_points,
             ground,
             float(params["depth_bias_m"]),
+            ground_texture=ground_texture,
+            ground_texture_stats=ground_texture_stats,
+            ground_range_m=ground_range_m,
+            ground_photo_weight=ground_photo_weight,
         )
         for episode in episodes
     }

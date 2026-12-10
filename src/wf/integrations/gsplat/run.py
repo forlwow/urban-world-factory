@@ -96,6 +96,11 @@ def main() -> None:
         "--cameras", nargs="+", help="Replay cameras, e.g. cam_front cam_left third_person"
     )
     parser.add_argument(
+        "--no-ground-texture",
+        action="store_true",
+        help="Skip optional photo-baked ground texture demo during replay",
+    )
+    parser.add_argument(
         "--resume", action="store_true", help="Reuse stages already completed for this run"
     )
     args = parser.parse_args()
@@ -152,6 +157,7 @@ def main() -> None:
                         iterations=20,
                         refine_stop_iter=15,
                         depth_start_iter=4,
+                        depth_stop_iter=15,
                         resolution_scale=0.25,
                         lpips=False,
                     )
@@ -172,9 +178,11 @@ def main() -> None:
                     path=str(rollout.path), artifact_id=rollout.artifact_id
                 )
                 include.update(("rollout", "replay_a", "replay_b"))
-                if args.cameras:
-                    for name in ("replay_a", "replay_b"):
+                for name in ("replay_a", "replay_b"):
+                    if args.cameras:
                         steps[name].params["cameras"] = args.cameras
+                    if args.no_ground_texture:
+                        steps[name].params["ground_texture"] = False
         recipe.steps = [step for step in recipe.steps if step.id in include]
     except (FileNotFoundError, ValueError, KeyError) as exc:
         parser.error(str(exc))

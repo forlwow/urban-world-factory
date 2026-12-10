@@ -136,6 +136,64 @@ class GroundSurface:
         return np.where(inside, np.where(fx >= fy, lower, upper), np.nan)
 
 
+def intersect_ground_surface(
+    ground: GroundSurface,
+    c2w: np.ndarray,
+    intrinsics: dict[str, float],
+    width: int,
+    height: int,
+    *,
+    min_depth_m: float = 0.1,
+    max_depth_m: float = 10.0,
+    iters: int = 5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Intersect OpenCV camera rays with a smooth GroundSurface using fixed-point refinement.
+
+    Returns ``(depth_m, hit_mask)`` where ``depth_m`` is axial camera-Z in meters.
+    """
+    u = (np.arange(width, dtype=np.float64) + 0.5 - intrinsics["cx"]) / intrinsics["fx"]
+    v = (np.arange(height, dtype=np.float64) + 0.5 - intrinsics["cy"]) / intrinsics["fy"]
+    dx, dy = np.meshgrid(u, v)
+    rays_cam = np.stack((dx, dy, np.ones_like(dx)), axis=-1)
+    rays_world = rays_cam @ c2w[:3, :3].T
+    origin = np.asarray(c2w[:3, 3], dtype=np.float64)
+    dz = rays_world[..., 2]
+
+    downward = dz < -1e-4
+    z_init = float(ground.height_at(origin[:2]))
+    if not np.isfinite(z_init):
+        z_init = float(np.nanmedian(ground.heights_m))
+    t = np.full((height, width), np.nan, dtype=np.float64)
+    t[downward] = (z_init - origin[2]) / dz[downward]
+
+    valid = downward & np.isfinite(t) & (t > min_depth_m) & (t <= max_depth_m * 1.5)
+    for _ in range(iters):
+        if not np.any(valid):
+            break
+        xy = origin[:2] + t[valid, None] * rays_world[valid, :2]
+        zh = ground.height_at(xy)
+        ok = np.isfinite(zh)
+        next_t = np.full_like(zh, np.nan)
+        next_t[ok] = (zh[ok] - origin[2]) / dz[valid][ok]
+        t_new = np.full((height, width), np.nan, dtype=np.float64)
+        t_new[valid] = next_t
+        t = t_new
+        valid = downward & np.isfinite(t) & (t > min_depth_m) & (t <= max_depth_m * 1.5)
+
+    hit = downward & np.isfinite(t) & (t > min_depth_m) & (t <= max_depth_m)
+    if np.any(hit):
+        xy = origin[:2] + t[hit, None] * rays_world[hit, :2]
+        zh = ground.height_at(xy)
+        z_ray = origin[2] + t[hit] * dz[hit]
+        converged = np.isfinite(zh) & (np.abs(z_ray - zh) <= 0.03)
+        hit_idx = np.flatnonzero(hit)
+        hit_flat = np.zeros(height * width, dtype=bool)
+        hit_flat[hit_idx[converged]] = True
+        hit = hit_flat.reshape(height, width)
+    depth_m = np.where(hit, t, np.nan).astype(np.float32)
+    return depth_m, hit
+
+
 def load_ground_surface(spec_dir: Path, spec: dict[str, Any]) -> GroundSurface:
     """Read the same metric heightfield and XY extents used for MuJoCo contacts."""
     from imageio.v2 import imread

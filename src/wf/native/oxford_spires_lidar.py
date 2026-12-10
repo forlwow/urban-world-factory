@@ -110,6 +110,56 @@ def nearest_index(stamps: np.ndarray, stamp: int | float) -> int:
     )
 
 
+def _so3_slerp(r0: np.ndarray, r1: np.ndarray, alpha: float) -> np.ndarray:
+    """Geodesic interpolation between two 3x3 rotation matrices."""
+    if alpha <= 0.0:
+        return r0.copy()
+    if alpha >= 1.0:
+        return r1.copy()
+    delta = r0.T @ r1
+    cos_theta = float(np.clip((np.trace(delta) - 1.0) * 0.5, -1.0, 1.0))
+    theta = math.acos(cos_theta)
+    if theta < 1e-8:
+        return r0.copy()
+    if abs(math.pi - theta) < 1e-6:
+        # Fallback for ~180 deg jumps (rare): pick nearer endpoint.
+        return r0.copy() if alpha < 0.5 else r1.copy()
+    axis = np.array(
+        [delta[2, 1] - delta[1, 2], delta[0, 2] - delta[2, 0], delta[1, 0] - delta[0, 1]],
+        dtype=np.float64,
+    ) / (2.0 * math.sin(theta))
+    k = np.array(
+        [[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]],
+        dtype=np.float64,
+    )
+    angle = alpha * theta
+    r_step = np.eye(3) + math.sin(angle) * k + (1.0 - math.cos(angle)) * (k @ k)
+    return r0 @ r_step
+
+
+def interpolate_tum_pose(
+    stamps: np.ndarray,
+    positions: np.ndarray,
+    rotations: np.ndarray,
+    query_s: float,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Interpolate ``T_world_base`` at ``query_s`` and return ``(pos, rot, nearest_dt_ms)``."""
+    idx = int(np.searchsorted(stamps, query_s))
+    if idx <= 0:
+        return positions[0].copy(), rotations[0].copy(), abs(float(query_s - stamps[0])) * 1000.0
+    if idx >= len(stamps):
+        return positions[-1].copy(), rotations[-1].copy(), abs(float(query_s - stamps[-1])) * 1000.0
+    t0, t1 = float(stamps[idx - 1]), float(stamps[idx])
+    nearest_ms = min(abs(query_s - t0), abs(query_s - t1)) * 1000.0
+    span = t1 - t0
+    if span <= 1e-12:
+        return positions[idx - 1].copy(), rotations[idx - 1].copy(), nearest_ms
+    alpha = (query_s - t0) / span
+    pos = (1.0 - alpha) * positions[idx - 1] + alpha * positions[idx]
+    rot = _so3_slerp(rotations[idx - 1], rotations[idx], alpha)
+    return pos, rot, nearest_ms
+
+
 def _filter_bracketed_occlusions(
     u: np.ndarray, v: np.ndarray, depth: np.ndarray, width: int, height: int, radius: int = 6
 ) -> np.ndarray:
@@ -283,9 +333,10 @@ def prepare_capture(
             stamp = timestamp_ns(source)
             scan_stamp = int(stamps[nearest_index(stamps, stamp)])
             scan_s = scan_stamp / 1e9
-            pose_index = nearest_index(pose_stamps, scan_s)
+            pose_pos, pose_rot, pose_delta_ms = interpolate_tum_pose(
+                pose_stamps, positions, rotations, scan_s
+            )
             delta_ms = abs(stamp - scan_stamp) / 1e6
-            pose_delta_ms = abs(scan_s - pose_stamps[pose_index]) * 1000
             train = name not in holdout
             counts = by_camera.setdefault(
                 camera_name, {"train": 0, "train_matched": 0, "train_exact_scan": 0, "holdout": 0}
@@ -312,8 +363,12 @@ def prepare_capture(
 
             member = members[scan_stamp]
             scan = parse_pcd_xyz(archive.read(member), member)
-            base = scan @ _T_BASE_LIDAR[:3, :3].T + _T_BASE_LIDAR[:3, 3] if cloud_frame == "lidar" else scan
-            tls_world = base @ rotations[pose_index].T + positions[pose_index]
+            base = (
+                scan @ _T_BASE_LIDAR[:3, :3].T + _T_BASE_LIDAR[:3, 3]
+                if cloud_frame == "lidar"
+                else scan
+            )
+            tls_world = base @ pose_rot.T + pose_pos
             world = tls_world @ local[:3, :3].T + local[:3, 3]
             pixels, depths, indices = project_mobile_depth(
                 world,
@@ -335,7 +390,7 @@ def prepare_capture(
                 depth_pixels=len(depths),
                 scan_timestamp_ns=scan_stamp,
                 scan_member=member,
-                pose_timestamp_s=float(pose_stamps[pose_index]),
+                pose_timestamp_s=float(scan_s),
             )
             if train or camera_name not in overlays:
                 rgb = cv2.imread(str(image_path), cv2.IMREAD_COLOR)

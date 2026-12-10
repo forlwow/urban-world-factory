@@ -20,7 +20,7 @@ from wf.native.oxford_spires_lidar import load_json
 _SH0 = 0.28209479177387814
 
 
-def render(splats, c2w, camera, width, height, sh_degree):
+def render(splats, c2w, camera, width, height, sh_degree, *, rasterize_mode: str = "antialiased"):
     return rasterization(
         means=splats["means"],
         quats=splats["quats"],
@@ -36,7 +36,19 @@ def render(splats, c2w, camera, width, height, sh_degree):
         near_plane=0.05,
         far_plane=100.0,
         render_mode="RGB+ED",
+        rasterize_mode=rasterize_mode,
     )
+
+
+def composite_background(rgb, alpha, background: str, *, eval_mode: bool = False):
+    if background == "black":
+        return rgb
+    if background == "white" or (background == "random" and eval_mode):
+        return rgb + (1.0 - alpha)
+    if background == "random":
+        bg = torch.rand((1, 1, 3), device=rgb.device, dtype=rgb.dtype)
+        return rgb + bg * (1.0 - alpha)
+    raise ValueError(f"Unsupported background mode '{background}'; expected white, black or random")
 
 
 def camera_matrix(intrinsics):
@@ -112,7 +124,7 @@ def _photo_ssim(gt, prediction):
     return ssim(gt.permute(2, 0, 1)[None], prediction.permute(2, 0, 1)[None], data_range=1.0)
 
 
-def _depth_loss(depth, alpha, pixels, target, max_depth_m: float = 20.0):
+def _depth_loss(depth, alpha, pixels, target, max_depth_m: float = 15.0):
     u, v = pixels.T
     valid = (target > 0.25) & (target <= max_depth_m)
     if not torch.any(valid):
@@ -123,19 +135,32 @@ def _depth_loss(depth, alpha, pixels, target, max_depth_m: float = 20.0):
     # Supervise in disparity (1/z) space so near-field ground geometry gets strong,
     # well-conditioned gradients while distant returns cannot overpower RGB loss.
     residual = F.smooth_l1_loss(1.0 / estimate, 1.0 / target, beta=0.05, reduction="none")
-    return (residual * confidence.detach() + 0.05 * (1.0 - confidence)).mean()
+    return (residual * confidence.detach() + 0.02 * (1.0 - confidence)).mean()
+
+
+def cosine_depth_weight(base_weight: float, step: int, start_iter: int, stop_iter: int) -> float:
+    """Cosine-anneal depth supervision to zero so late iterations recover fine RGB texture."""
+    if base_weight <= 0.0 or step < start_iter or step >= stop_iter:
+        return 0.0
+    span = max(1, stop_iter - start_iter)
+    progress = (step - start_iter) / span
+    return base_weight * 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
 @torch.no_grad()
-def _evaluate(splats, load_frame, ids, degree, perceptual):
+def _evaluate(splats, load_frame, ids, degree, perceptual, *, background: str, rasterize_mode: str):
     if perceptual is not None:
         perceptual.to("cuda").eval()
     results = []
     for index in ids:
         image, c2w, camera, _, _ = _frame_on_gpu(load_frame(index))
         height, width = image.shape[:2]
-        colors, _, _ = render(splats, c2w, camera, width, height, degree)
-        prediction = colors[0, ..., :3].clamp(0, 1)
+        colors, alpha, _ = render(
+            splats, c2w, camera, width, height, degree, rasterize_mode=rasterize_mode
+        )
+        prediction = composite_background(
+            colors[0, ..., :3], alpha[0], background, eval_mode=True
+        ).clamp(0, 1)
         mse = F.mse_loss(prediction, image).clamp_min(1e-10)
         row = dict(psnr_db=float(-10 * mse.log10()), ssim=float(_photo_ssim(image, prediction)))
         if perceptual is not None:
@@ -161,18 +186,31 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
     iterations = int(params["iterations"])
     max_points = int(params["max_points"])
     depth_weight = float(params["depth_weight"])
-    depth_max_m = float(params.get("depth_max_m", 20.0))
+    depth_max_m = float(params.get("depth_max_m", 15.0))
     refine_stop = int(params.get("refine_stop_iter", min(int(iterations * 0.75), 25_000)))
     depth_start = int(params.get("depth_start_iter", min(500, iterations // 5)))
+    depth_stop = int(params.get("depth_stop_iter", refine_stop))
+    background = str(params.get("background", "white"))
+    rasterize_mode = str(params.get("rasterize_mode", "antialiased"))
+    exposure_comp = bool(params.get("exposure_comp", True))
     degree = int(params["sh_degree"])
     scale = float(params["resolution_scale"])
     seed = int(params["seed"])
     if iterations <= 0 or max_points < 4 or not 0 <= degree <= 3 or not 0 < scale <= 1:
         raise ValueError("Invalid training budget, SH degree or resolution")
-    if not math.isfinite(depth_weight) or depth_weight < 0 or not math.isfinite(depth_max_m) or depth_max_m <= 0.25:
+    if (
+        not math.isfinite(depth_weight)
+        or depth_weight < 0
+        or not math.isfinite(depth_max_m)
+        or depth_max_m <= 0.25
+    ):
         raise ValueError("depth_weight must be finite/nonnegative and depth_max_m must exceed 0.25 m")
-    if not 0 <= refine_stop <= iterations or not 0 <= depth_start < iterations:
-        raise ValueError("Invalid refine_stop_iter or depth_start_iter")
+    if not 0 <= refine_stop <= iterations or not 0 <= depth_start < depth_stop <= iterations:
+        raise ValueError("Invalid refine_stop_iter, depth_start_iter, or depth_stop_iter")
+    if background not in ("white", "black", "random"):
+        raise ValueError(f"Unsupported background mode: {background}")
+    if rasterize_mode not in ("classic", "antialiased"):
+        raise ValueError(f"Unsupported rasterize_mode: {rasterize_mode}")
     train_ids = [i for i, entry in enumerate(entries) if entry["split"] == "train"]
     test_ids = [i for i, entry in enumerate(entries) if entry["split"] == "holdout"]
     if (
@@ -181,6 +219,7 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
         or (depth_weight and not any(entries[i]["depth"] for i in train_ids))
     ):
         raise ValueError("Empty training/holdout split or missing mobile LiDAR targets")
+    train_slot = {frame_idx: slot for slot, frame_idx in enumerate(train_ids)}
 
     @functools.lru_cache(maxsize=16)
     def load_frame(index):
@@ -214,6 +253,11 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
         key: torch.optim.Adam([{"params": splats[key], "name": key}], lr=lr, eps=1e-15)
         for key, lr in lrs.items()
     }
+    exp_log_scale = torch.zeros((len(train_ids), 3), device="cuda", requires_grad=True)
+    exp_bias = torch.zeros((len(train_ids), 3), device="cuda", requires_grad=True)
+    exp_optimizer = (
+        torch.optim.Adam([exp_log_scale, exp_bias], lr=1e-3, eps=1e-15) if exposure_comp else None
+    )
     scheduler = torch.optim.lr_scheduler.ExponentialLR(
         optimizers["means"], gamma=0.01 ** (1 / iterations)
     )
@@ -226,26 +270,40 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
     for step in range(iterations):
         if step % len(train_ids) == 0:
             order = rng.permutation(train_ids)
-        image, c2w, camera, pixels, target = _frame_on_gpu(
-            load_frame(int(order[step % len(train_ids)]))
-        )
+        frame_idx = int(order[step % len(train_ids)])
+        image, c2w, camera, pixels, target = _frame_on_gpu(load_frame(frame_idx))
         height, width = image.shape[:2]
         active_degree = min(degree, step // 1000)
-        values, alpha, info = render(splats, c2w, camera, width, height, active_degree)
-        prediction = values[0, ..., :3]
+        values, alpha, info = render(
+            splats, c2w, camera, width, height, active_degree, rasterize_mode=rasterize_mode
+        )
+        prediction = composite_background(values[0, ..., :3], alpha[0], background, eval_mode=False)
+        exp_reg = prediction.new_zeros(())
+        if exp_optimizer is not None and step >= depth_start:
+            slot = train_slot[frame_idx]
+            ls = (exp_log_scale[slot] - exp_log_scale.mean(dim=0)).clamp(-0.35, 0.35)
+            bi = (exp_bias[slot] - exp_bias.mean(dim=0)).clamp(-0.15, 0.15)
+            prediction = (prediction * ls.exp() + bi).clamp(0.0, 1.0)
+            exp_reg = 1e-3 * (ls.pow(2).mean() + bi.pow(2).mean())
         rgb_loss = 0.8 * F.l1_loss(prediction, image) + 0.2 * (1 - _photo_ssim(image, prediction))
-        loss = rgb_loss + 0.01 * (
-            splats["opacities"].sigmoid().mean() + splats["scales"].exp().mean()
+        loss = (
+            rgb_loss
+            + exp_reg
+            + 0.01 * (splats["opacities"].sigmoid().mean() + splats["scales"].exp().mean())
         )
         d_loss = loss.new_zeros(())
-        if depth_weight and step >= depth_start and len(target):
+        w_depth = cosine_depth_weight(depth_weight, step, depth_start, depth_stop)
+        if w_depth > 0.0 and len(target):
             d_loss = _depth_loss(values[..., 3], alpha, pixels, target, max_depth_m=depth_max_m)
-            loss = loss + depth_weight * d_loss
+            loss = loss + w_depth * d_loss
             supervised_steps += 1
         loss.backward()
         for optimizer in optimizers.values():
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
+        if exp_optimizer is not None and step >= depth_start:
+            exp_optimizer.step()
+            exp_optimizer.zero_grad(set_to_none=True)
         scheduler.step()
         if step < refine_stop:
             strategy.step_post_backward(
@@ -257,7 +315,7 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
             print(
                 f"{step + 1}/{iterations} loss={float(loss.detach()):.5f} "
                 f"rgb={float(rgb_loss.detach()):.5f} depth={float(d_loss.detach()):.5f} "
-                f"splats={len(splats['means'])}",
+                f"w_d={w_depth:.4f} splats={len(splats['means'])}",
                 flush=True,
             )
     if depth_weight and not supervised_steps:
@@ -267,13 +325,23 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
     np.savez(
         visual / "checkpoint.npz",
         sh_degree=active_degree,
+        background=np.array(background),
+        rasterize_mode=np.array(rasterize_mode),
         **{name: value.numpy() for name, value in tensors.items()},
     )
     ply_tensors = dict(tensors)
     ply_tensors["shN"] = ply_tensors["shN"][:, : (active_degree + 1) ** 2 - 1]
     export_splats(**ply_tensors, format="ply", save_to=str(visual / "splat.ply"))
     train_peak = int(torch.cuda.max_memory_reserved())
-    rows, average = _evaluate(splats, load_frame, test_ids, active_degree, perceptual)
+    rows, average = _evaluate(
+        splats,
+        load_frame,
+        test_ids,
+        active_degree,
+        perceptual,
+        background=background,
+        rasterize_mode=rasterize_mode,
+    )
     return {
         "holdout_mean": average,
         "holdout_frames": [

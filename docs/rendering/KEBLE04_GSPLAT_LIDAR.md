@@ -82,13 +82,13 @@ python -m wf.integrations.gsplat.run \
 
 也可用 `--rollout-dir <01_artifacts/episodes/sim_raw/工件目录>` 直接指定工件。暂时只训练时省略 rollout 参数，随后用同一个 run ID 加 rollout 参数与 `--resume`，会复用已完成的准备和训练。`--resume` 的粒度是已完成的阶段，训练中途退出时会重训该组。
 
-`undist-clouds-image-synced.zip` 为雷达坐标系（`cloud_frame: lidar`），预处理会先通过官方 `T_base_lidar`（绕 Z 轴 180° + Z 平移 0.124 m）转到 `base` 系后再乘 `gt-tum.txt`，并对 `0.5–20 m` 深度做夹逼防穿透过滤。正式配方每组 30,000 步、全分辨率（`resolution_scale: 1.0`）、MCMC 高斯上限 150 万，第 22,500 步停止增点与位置噪声注入以留出精调冷却期。B 组在视差空间（`1/z`）监督深度（`depth_weight: 0.05`）。两组固定种子和视角划分。默认评估 LPIPS，首次使用会下载 AlexNet 权重。离线服务器可预先运行下面的命令，或用 `--skip-lpips` 运行只含 PSNR/SSIM 的评估。
+`undist-clouds-image-synced.zip` 为雷达坐标系（`cloud_frame: lidar`），预处理会先通过官方 `T_base_lidar`（绕 Z 轴 180° + Z 平移 0.124 m）转到 `base` 系后，再以 `gt-tum.txt` 的线性/SLERP 连续插值位姿投影，并对 `0.5–20 m` 深度做夹逼防穿透过滤（体素 `0.04 m`，上限 30 万种子）。正式配方每组 30,000 步、全分辨率（`resolution_scale: 1.0`）、MCMC 高斯上限 250 万、`antialiased` + 白色天空背景 + 每帧零均值曝光补偿，第 22,500 步停止增点与位置噪声注入。B 组在视差空间（`1/z`）监督 `<=15 m` 深度（初始权重 `0.02`，第 `500–22,500` 步余弦退火归零）。两组固定种子和视角划分。默认评估 LPIPS，首次使用会下载 AlexNet 权重。离线服务器可预先运行下面的命令，或用 `--skip-lpips` 运行只含 PSNR/SSIM 的评估。
 
 ```bash
 conda run -n gsplat python -c 'import lpips; lpips.LPIPS(net="alex")'
 ```
 
-默认回放前视和第三人称。若要额外回放四向相机，添加 `--cameras cam_front cam_back cam_left cam_right third_person`。回放用训练所得背景和已记录机器人前景深度进行合成，留出图与深度指标取自原始背景。
+默认回放前视和第三人称，同时输出纯原始背景合成视频 `sync_demo.mp4` 和可选的实拍石板地面融合视频 `sync_demo_textured.mp4`（可用 `--no-ground-texture` 关闭后者）。若要额外回放四向相机，添加 `--cameras cam_front cam_back cam_left cam_right third_person`。留出图与深度/遮挡指标始终取自纯原始 3DGS 背景。
 
 ## 5. 找输出与核对 A/B
 
@@ -96,16 +96,17 @@ conda run -n gsplat python -c 'import lpips; lpips.LPIPS(net="alex")'
 $WM_DATA_ROOT/02_runs/gsplat_0001/
 ├── manifest.json                          # 每步输出的绝对路径
 ├── recipe_snapshot.yaml                   # 本次实际使用的配方与输入
-├── logs/train_a.log、train_b.log             # GPU worker 日志
+├── logs/train_a.log、train_b.log             # GPU worker 日志（含 rgb/depth/w_d 拆分）
 └── report/
     ├── ab_summary.json                    # A、B 的留出图和回放汇总
     └── demos/replay_a/ 或 replay_b/
         ├── replay_report.json
         └── ep_00000/
-            ├── sync_demo.mp4              # 左右栏第三人称合成和前视
+            ├── sync_demo.mp4              # 纯原始 3DGS 左右栏（第三人称合成 + 前视）
+            ├── sync_demo_textured.mp4     # 3DGS 建筑 + 实拍地面图集融合双栏成片
             ├── *_background.mp4           # 原始背景 RGB
             ├── third_person_composited.mp4
-            ├── background_depth.h5        # 按相机存轴向深度与 alpha
+            ├── background_depth.h5        # 按相机存轴向深度与 alpha（传 Drive 请排除）
             ├── frames.jsonl               # 逐帧 TLS 深度、覆盖、近地缺测和遮挡
             └── summary.json
 ```

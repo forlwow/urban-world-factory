@@ -17,11 +17,12 @@ from wf.native.oxford_spires_ingest import (
 )
 from wf.native.oxford_spires_lidar import (
     capture_frame_sources,
+    interpolate_tum_pose,
     prepare_capture,
     project_mobile_depth,
     timestamp_ns,
 )
-from wf.native.render_geometry import GroundSurface
+from wf.native.render_geometry import GroundSurface, intersect_ground_surface
 
 
 def _capture_fixture(root: Path):
@@ -236,3 +237,63 @@ def test_streamed_raw_depth_and_robot_replay(tmp_path):
     with h5py.File(output / "background_depth.h5", "r") as rendered:
         assert np.isnan(rendered["cam_front/depth_m"][0, 12, 17])
     assert (output / "sync_demo.mp4").stat().st_size > 0
+
+
+def test_interpolate_tum_pose_linear_and_slerp():
+    stamps = np.array([10.0, 10.1], dtype=np.float64)
+    positions = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=np.float64)
+    r0 = np.eye(3)
+    # +90 deg rotation around Z
+    r1 = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    pos, rot, dt_ms = interpolate_tum_pose(stamps, positions, np.stack([r0, r1]), 10.05)
+    assert pos.tolist() == pytest.approx([1.0, 0.0, 0.0])
+    assert dt_ms == pytest.approx(50.0)
+    c45 = np.cos(np.pi / 4)
+    expected = np.array([[c45, -c45, 0.0], [c45, c45, 0.0], [0.0, 0.0, 1.0]])
+    assert np.allclose(rot, expected, atol=1e-6)
+
+
+def test_intersect_ground_surface_and_obstacle_safe_ground_texture():
+    from wf.integrations.gs2d.ground_texture import GroundTexture
+    from wf.integrations.gsplat.replay import _apply_ground_texture
+
+    # Flat ground at z=0.0; camera at (0, 0, 1.0) looking forward (+X) with OpenCV axes:
+    # +x_cam -> -Y_world, +y_cam -> -Z_world, +z_cam -> +X_world.
+    ground = GroundSurface(np.zeros((5, 5), dtype=np.float64), (-5.0, 15.0, -5.0, 5.0))
+    c2w = np.array(
+        [
+            [0.0, 0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    intr = dict(fx=20.0, fy=20.0, cx=16.0, cy=12.0, width=32, height=24)
+    depth_m, hit = intersect_ground_surface(ground, c2w, intr, 32, 24, max_depth_m=10.0)
+    # Upward rays (v < cy) must not hit ground; downward ray at (u=16, v=17) has dy=5.5/20 -> z_cam = 1 / (5.5/20)
+    assert not np.any(hit[:12, :])
+    assert hit[17, 16]
+    assert depth_m[17, 16] == pytest.approx(20.0 / 5.5, abs=1e-3)
+
+    # Bake uniform bright cobblestone color into GroundTexture; verify raised wall pixel is protected.
+    tex = GroundTexture(
+        rgb=np.full((8, 8, 3), [200, 180, 160], dtype=np.uint8),
+        covered=np.ones((8, 8), dtype=bool),
+        bounds_xy=(-5.0, 15.0, -5.0, 5.0),
+    )
+    gs_rgb = np.full((24, 32, 3), 40, dtype=np.uint8)
+    gs_depth = np.full((24, 32), 6.0, dtype=np.float32)
+    # Place a genuine vertical wall at (v=17, u=10) at distance 1.5 m -> world z = 1.0 - 1.5*(5.5/20) = 0.5875 m (>0.22 m!)
+    gs_depth[17, 10] = 1.5
+    gs_alpha = np.ones((24, 32), dtype=np.float32)
+    out_rgb, out_depth, _ = _apply_ground_texture(
+        gs_rgb, gs_depth, gs_alpha, c2w, intr, ground, tex, ground_range_m=10.0, photo_weight=1.0
+    )
+    # Unobstructed ground pixel at (17, 16) receives photo texture & exact TLS ground depth.
+    assert out_rgb[17, 16].tolist() == [200, 180, 160]
+    assert out_depth[17, 16] == pytest.approx(20.0 / 5.5, abs=1e-3)
+    # Raised obstacle pixel at (17, 10) keeps original 3DGS wall color & depth!
+    assert out_rgb[17, 10].tolist() == [40, 40, 40]
+    assert out_depth[17, 10] == pytest.approx(1.5)
+
