@@ -23,6 +23,59 @@ from wf.native.render_geometry import (
 
 _CAMERAS = ("cam_front", "cam_back", "cam_left", "cam_right", "third_person")
 _SPLAT_KEYS = ("means", "scales", "quats", "opacities", "sh0", "shN")
+_TLSReturns = tuple[np.ndarray, np.ndarray, np.ndarray]
+
+
+def _project_tls_returns(tls_points, c2w, intr, width, height, ground) -> _TLSReturns:
+    pixels, depth, indices = project_mobile_depth(tls_points, c2w, intr, width, height)
+    xyz = tls_points[indices]
+    return pixels, depth, xyz[:, 2] - ground.height_at(xyz[:, :2])
+
+
+def _tls_ground_visibility(
+    ground_depth: np.ndarray, returns: _TLSReturns
+) -> tuple[np.ndarray, np.ndarray]:
+    """Classify directly measured ground and nearby foreground at the texture boundary."""
+    pixels, depth, height_above_ground = returns
+    x, y = pixels.T
+    surface_depth = ground_depth[y, x]
+    # Both pixel quantization and heightfield error grow at grazing angles.
+    depth_tolerance = 0.10 + 0.025 * ground_depth
+    tolerance = depth_tolerance[y, x]
+    on_surface = (np.abs(height_above_ground) <= 0.05) & (
+        np.abs(depth - surface_depth) <= tolerance
+    )
+    in_front = (depth < surface_depth - tolerance) & (
+        (height_above_ground > 0.05) | ~np.isfinite(height_above_ground)
+    )
+    measured = np.zeros(ground_depth.shape, dtype=bool)
+    measured[y, x] = True
+    supported = np.zeros_like(measured)
+    supported[y[on_surface], x[on_surface]] = True
+    foreground = np.zeros_like(measured)
+    foreground[y[in_front], x[in_front]] = True
+
+    # Interpolate only a single unmeasured pixel between two consistent ground returns.
+    bracketed = np.zeros_like(measured)
+    adjacent = np.abs(np.diff(ground_depth, axis=1)) <= np.minimum(
+        depth_tolerance[:, :-1], depth_tolerance[:, 1:]
+    )
+    bracketed[:, 1:-1] |= supported[:, :-2] & supported[:, 2:] & adjacent[:, :-1] & adjacent[:, 1:]
+    adjacent = np.abs(np.diff(ground_depth, axis=0)) <= np.minimum(
+        depth_tolerance[:-1, :], depth_tolerance[1:, :]
+    )
+    bracketed[1:-1, :] |= supported[:-2, :] & supported[2:, :] & adjacent[:-1, :] & adjacent[1:, :]
+    supported |= ~measured & bracketed
+    supported &= np.isfinite(ground_depth)
+
+    # Keep a one-pixel guard at measured silhouettes, including diagonal neighbors.
+    near_foreground = foreground.copy()
+    near_foreground[:, 1:] |= foreground[:, :-1]
+    near_foreground[:, :-1] |= foreground[:, 1:]
+    protected = near_foreground.copy()
+    protected[1:, :] |= near_foreground[:-1, :]
+    protected[:-1, :] |= near_foreground[1:, :]
+    return supported & ~protected, protected
 
 
 def _apply_ground_texture(
@@ -36,6 +89,7 @@ def _apply_ground_texture(
     *,
     ground_range_m: float = 10.0,
     photo_weight: float = 1.0,
+    tls_returns: _TLSReturns | None = None,
     diagnostics: dict[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Blend calibrated photo ground texture onto unobstructed TLS ground pixels."""
@@ -49,6 +103,8 @@ def _apply_ground_texture(
             ground_hit=g_hit,
             atlas_covered=np.zeros_like(g_hit),
             foreground_protected=np.zeros_like(g_hit),
+            tls_ground_restored=np.zeros_like(g_hit),
+            tls_foreground_protected=np.zeros_like(g_hit),
         )
     if not np.any(g_hit):
         return rgb, gs_depth, gs_alpha
@@ -74,6 +130,13 @@ def _apply_ground_texture(
         h_above = pts[:, 2] - ground.height_at(pts[:, :2])
         is_obstacle = (~np.isfinite(h_above)) | (h_above > 0.22)
         keep[closer] = ~is_obstacle
+    if tls_returns is not None:
+        supported, protected = _tls_ground_visibility(g_depth, tls_returns)
+        if diagnostics is not None:
+            restored = ~keep & supported[y, x]
+            diagnostics["tls_ground_restored"][y[restored], x[restored]] = True
+            diagnostics["tls_foreground_protected"] = covered & protected
+        keep = (keep | supported[y, x]) & ~protected[y, x]
     if diagnostics is not None:
         diagnostics["foreground_protected"][y[~keep], x[~keep]] = True
 
@@ -248,12 +311,9 @@ def render_episode(
                     fg_depths[index] if camera == "third_person" and fg_depths is not None else None
                 )
                 # TLS references use the same camera matrix as the visual renderer (always raw 3DGS).
-                pixels, reference, tls_indices = project_mobile_depth(
-                    tls_points, c2w, intr, width, height
-                )
-                xyz = tls_points[tls_indices]
-                ground_z = ground.height_at(xyz[:, :2])
-                ground_hits = np.abs(xyz[:, 2] - ground_z) <= 0.15
+                tls_returns = _project_tls_returns(tls_points, c2w, intr, width, height, ground)
+                pixels, reference, height_above_ground = tls_returns
+                ground_hits = np.abs(height_above_ground) <= 0.15
                 stats, errors = _measure(
                     depth, alpha, pixels, reference, ground_hits, fg_depth, depth_bias_m
                 )
@@ -288,6 +348,7 @@ def render_episode(
                         ground_texture,
                         ground_range_m=ground_range_m,
                         photo_weight=ground_photo_weight,
+                        tls_returns=tls_returns,
                     )
                 if fg_depth is not None:
                     fg_rgb = np.asarray(reader.get_next_data())

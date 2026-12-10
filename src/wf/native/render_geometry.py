@@ -145,53 +145,84 @@ def intersect_ground_surface(
     *,
     min_depth_m: float = 0.1,
     max_depth_m: float = 10.0,
-    iters: int = 5,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Intersect OpenCV camera rays with a smooth GroundSurface using fixed-point refinement.
-
-    Returns ``(depth_m, hit_mask)`` where ``depth_m`` is axial camera-Z in meters.
-    """
+    """Find the first hit on the two triangles per heightfield cell in camera-Z meters."""
     u = (np.arange(width, dtype=np.float64) + 0.5 - intrinsics["cx"]) / intrinsics["fx"]
     v = (np.arange(height, dtype=np.float64) + 0.5 - intrinsics["cy"]) / intrinsics["fy"]
     dx, dy = np.meshgrid(u, v)
-    rays_cam = np.stack((dx, dy, np.ones_like(dx)), axis=-1)
-    rays_world = rays_cam @ c2w[:3, :3].T
-    origin = np.asarray(c2w[:3, 3], dtype=np.float64)
-    dz = rays_world[..., 2]
+    directions = np.column_stack((dx.ravel(), dy.ravel(), np.ones(width * height))) @ c2w[:3, :3].T
+    origin = c2w[:3, 3].astype(np.float64, copy=True)
+    grid = ground.heights_m
+    rows, cols = grid.shape
+    x0, x1, y0, y1 = ground.bounds_xy
+    scale = np.array([(cols - 1) / (x1 - x0), (rows - 1) / (y1 - y0)])
+    origin[:2] = (origin[:2] - [x0, y0]) * scale
+    directions[:, :2] *= scale
 
-    downward = dz < -1e-4
-    z_init = float(ground.height_at(origin[:2]))
-    if not np.isfinite(z_init):
-        z_init = float(np.nanmedian(ground.heights_m))
-    t = np.full((height, width), np.nan, dtype=np.float64)
-    t[downward] = (z_init - origin[2]) / dz[downward]
+    # Clip to the heightfield bounds first. The Z slab skips rays that never reach the mesh.
+    enter = np.full(len(directions), min_depth_m, dtype=np.float64)
+    leave = np.full_like(enter, max_depth_m)
+    for axis, (lower, upper) in enumerate(((0, cols - 1), (0, rows - 1), (grid.min(), grid.max()))):
+        rate = directions[:, axis]
+        stationary = np.abs(rate) < 1e-12
+        first = np.divide(
+            lower - origin[axis], rate, out=np.full_like(rate, -np.inf), where=~stationary
+        )
+        last = np.divide(
+            upper - origin[axis], rate, out=np.full_like(rate, np.inf), where=~stationary
+        )
+        enter = np.maximum(enter, np.minimum(first, last))
+        leave = np.minimum(leave, np.maximum(first, last))
+        if not lower <= origin[axis] <= upper:
+            leave[stationary] = -np.inf
 
-    valid = downward & np.isfinite(t) & (t > min_depth_m) & (t <= max_depth_m * 1.5)
-    for _ in range(iters):
-        if not np.any(valid):
-            break
-        xy = origin[:2] + t[valid, None] * rays_world[valid, :2]
-        zh = ground.height_at(xy)
-        ok = np.isfinite(zh)
-        next_t = np.full_like(zh, np.nan)
-        next_t[ok] = (zh[ok] - origin[2]) / dz[valid][ok]
-        t_new = np.full((height, width), np.nan, dtype=np.float64)
-        t_new[valid] = next_t
-        t = t_new
-        valid = downward & np.isfinite(t) & (t > min_depth_m) & (t <= max_depth_m * 1.5)
+    depth = np.full(len(directions), np.nan, dtype=np.float32)
+    eps = 1e-9
+    active = np.flatnonzero(enter <= leave + eps)
+    cell_limit = np.array([cols - 2, rows - 2])
+    while active.size:
+        start = enter[active]
+        direction = directions[active]
+        xy_rate = direction[:, :2]
+        cell_xy = origin[:2] + start[:, None] * xy_rate
+        # A ray starting at a grid line enters the cell on its travel side.
+        cell = np.clip(np.floor(cell_xy + eps * np.sign(xy_rate)).astype(np.intp), 0, cell_limit)
+        x, y = cell.T
+        boundary = cell + (xy_rate > 0)
+        crossing = np.divide(
+            boundary - origin[:2],
+            xy_rate,
+            out=np.full_like(xy_rate, np.inf),
+            where=np.abs(xy_rate) >= 1e-12,
+        ).min(axis=1)
+        end = np.minimum(leave[active], crossing)
 
-    hit = downward & np.isfinite(t) & (t > min_depth_m) & (t <= max_depth_m)
-    if np.any(hit):
-        xy = origin[:2] + t[hit, None] * rays_world[hit, :2]
-        zh = ground.height_at(xy)
-        z_ray = origin[2] + t[hit] * dz[hit]
-        converged = np.isfinite(zh) & (np.abs(z_ray - zh) <= 0.03)
-        hit_idx = np.flatnonzero(hit)
-        hit_flat = np.zeros(height * width, dtype=bool)
-        hit_flat[hit_idx[converged]] = True
-        hit = hit_flat.reshape(height, width)
-    depth_m = np.where(hit, t, np.nan).astype(np.float32)
-    return depth_m, hit
+        z00, z10, z01, z11 = grid[y, x], grid[y, x + 1], grid[y + 1, x], grid[y + 1, x + 1]
+        sx = np.column_stack((z10 - z00, z11 - z01))
+        sy = np.column_stack((z11 - z10, z01 - z00))
+        ox, oy = (origin[:2] - cell).T
+        numerator = z00[:, None] + sx * ox[:, None] + sy * oy[:, None] - origin[2]
+        denominator = direction[:, 2, None] - sx * xy_rate[:, 0, None] - sy * xy_rate[:, 1, None]
+        roots = np.divide(
+            numerator,
+            denominator,
+            out=np.full_like(numerator, np.inf),
+            where=np.abs(denominator) >= 1e-12,
+        )
+        in_cell = (roots >= start[:, None] - eps) & (roots <= end[:, None] + eps)
+        delta = (ox - oy)[:, None] + np.where(in_cell, roots, 0) * (xy_rate[:, 0] - xy_rate[:, 1])[
+            :, None
+        ]
+        on_triangle = np.column_stack((delta[:, 0] >= -eps, delta[:, 1] <= eps))
+        best = np.where(in_cell & on_triangle & (roots > min_depth_m), roots, np.inf).min(axis=1)
+        hit = np.isfinite(best)
+        depth[active[hit]] = best[hit]
+        advance = ~hit & (crossing < leave[active] - eps)
+        enter[active[advance]] = np.maximum(start[advance], crossing[advance]) + eps
+        active = active[advance]
+
+    depth = depth.reshape(height, width)
+    return depth, np.isfinite(depth)
 
 
 def load_ground_surface(spec_dir: Path, spec: dict[str, Any]) -> GroundSurface:

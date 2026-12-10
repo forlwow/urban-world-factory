@@ -16,6 +16,7 @@ from wf.integrations.gs2d.ground_texture import GroundTexture, build_ground_text
 from wf.integrations.gsplat.replay import (
     _apply_ground_texture,
     _ground_assets,
+    _project_tls_returns,
     _resolve_photo_capture,
 )
 from wf.native.oxford_spires_lidar import load_json
@@ -86,6 +87,8 @@ def _write_frame(
         "ground_hit_without_atlas": int((hit & ~covered).sum()),
         "atlas_covered": int(covered.sum()),
         "foreground_protected": int(protected.sum()),
+        "tls_ground_restored": int(masks["tls_ground_restored"].sum()),
+        "tls_foreground_protected": int(masks["tls_foreground_protected"].sum()),
         "ground_hit_without_saved_gs_depth": int((hit & ~valid).sum()),
         "valid_signed_residual": int(valid.sum()),
         "in_front_of_ground_by_0_15m": int((residual < -0.15).sum()),
@@ -102,10 +105,17 @@ def _audit_episode(
     replay_params: dict,
     *,
     background: str | None,
+    tls_points: np.ndarray | None = None,
+    compare: bool = False,
 ) -> list[dict]:
     camera = "cam_front"
     intrinsics = load_json(episode / "meta.json")["extra"]["camera_intrinsics"][camera]
     shape = (int(intrinsics["height"]), int(intrinsics["width"]))
+    intr = [intrinsics[key] for key in ("fx", "fy", "cx", "cy")]
+    texture_params = {
+        "ground_range_m": float(replay_params.get("ground_range_m", 10.0)),
+        "photo_weight": float(replay_params.get("ground_photo_weight", 1.0)),
+    }
     with (
         h5py.File(episode / "telemetry.h5", "r") as telemetry,
         h5py.File(replay / "background_depth.h5", "r") as saved,
@@ -133,27 +143,42 @@ def _audit_episode(
             rgb, depth, alpha = video.get_data(frame), depths[frame], alphas[frame]
             if rgb.shape != (*shape, 3):
                 raise ValueError(f"Saved video resolution does not match the camera: {replay}")
-            masks = {}
-            _apply_ground_texture(
-                rgb,
-                depth,
-                alpha,
-                poses[frame],
-                intrinsics,
-                ground,
-                texture,
-                ground_range_m=float(replay_params.get("ground_range_m", 10.0)),
-                photo_weight=float(replay_params.get("ground_photo_weight", 1.0)),
-                diagnostics=masks,
+            c2w = poses[frame]
+            returns = (
+                _project_tls_returns(tls_points, c2w, intr, shape[1], shape[0], ground)
+                if tls_points is not None
+                else None
             )
+            masks = {}
+            inputs = (rgb, depth, alpha, c2w, intrinsics, ground, texture)
+            repaired, _, _ = _apply_ground_texture(
+                *inputs, tls_returns=returns, diagnostics=masks, **texture_params
+            )
+            frame_dir = output / f"frame_{frame:06d}"
             counts = _write_frame(
-                output / f"frame_{frame:06d}",
+                frame_dir,
                 rgb,
                 depth,
                 alpha,
                 masks,
                 white_background=background in ("white", "random"),
             )
+            if compare:
+                legacy_masks = {}
+                legacy, _, _ = _apply_ground_texture(
+                    *inputs, diagnostics=legacy_masks, **texture_params
+                )
+                imageio.imwrite(frame_dir / "textured_legacy_visibility.png", legacy)
+                imageio.imwrite(frame_dir / "textured_tls_visibility.png", repaired)
+                changes = np.zeros_like(rgb)
+                changes[masks["tls_ground_restored"]] = (40, 190, 110)
+                changes[
+                    masks["tls_foreground_protected"] & ~legacy_masks["foreground_protected"]
+                ] = (228, 55, 78)
+                imageio.imwrite(frame_dir / "tls_visibility_changes.png", changes)
+                counts["legacy_foreground_protected"] = int(
+                    legacy_masks["foreground_protected"].sum()
+                )
             result.append({"frame": frame, "seconds": float(stamps[frame] - stamps[0]), **counts})
     return result
 
@@ -167,6 +192,11 @@ def main() -> None:
     parser.add_argument(
         "--out", type=Path, help="New output directory (default: report/ground_audit)"
     )
+    parser.add_argument(
+        "--compare",
+        action="store_true",
+        help="Compare legacy and TLS visibility on exact ground geometry",
+    )
     args = parser.parse_args()
     frames = sorted(set(args.frames))
     if frames[0] < 0:
@@ -179,6 +209,7 @@ def main() -> None:
         rollout_path = _artifact(run, "rollout", "rollout_episode", "episodes/sim_raw", manifest)
         tls_scene = physics_scene_for_rollout(ArtifactRecord.from_dir(rollout_path))
         capture, ground = _ground_assets(tls_scene)
+        tls_points = np.load(capture / "tls" / "cropped_local.npy").astype(np.float32)
         episode = rollout_path / "ep_00000"
         groups = {}
         for suffix in ("a", "b"):
@@ -219,6 +250,8 @@ def main() -> None:
                     atlas_cache[key],
                     params,
                     background=background,
+                    tls_points=tls_points,
+                    compare=args.compare,
                 )
             write_json(
                 stage / "summary.json",
@@ -229,6 +262,9 @@ def main() -> None:
                     "depth_encoding": "millimeters; 0 means invalid; clipped to 65.535 m",
                     "residual": "GS expected depth minus TLS-derived ground depth; red negative, blue positive",
                     "gray_preview": "approximate gray compositing from decoded RGB and saved alpha",
+                    "visibility_comparison": "Both renders use exact ground geometry; only foreground protection differs"
+                    if args.compare
+                    else None,
                     "groups": results,
                 },
             )

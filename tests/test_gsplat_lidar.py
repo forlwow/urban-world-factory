@@ -240,16 +240,34 @@ def test_streamed_raw_depth_and_robot_replay(tmp_path):
         assert np.isnan(rendered["cam_front/depth_m"][0, 12, 17])
     assert (output / "sync_demo.mp4").stat().st_size > 0
     audit_dir = tmp_path / "ground_audit"
-    tex = GroundTexture(np.zeros((2, 2, 3), dtype=np.uint8), np.ones((2, 2), bool), ground.bounds_xy)
-    rows = _audit_episode(episode, output, audit_dir, [1], ground, tex, {}, background="white")
+    tex = GroundTexture(
+        np.zeros((2, 2, 3), dtype=np.uint8), np.ones((2, 2), bool), ground.bounds_xy
+    )
+    rows = _audit_episode(
+        episode,
+        output,
+        audit_dir,
+        [1],
+        ground,
+        tex,
+        {},
+        background="white",
+        tls_points=points,
+        compare=True,
+    )
     assert rows[0]["frame"] == 1
     assert rows[0]["seconds"] == pytest.approx(0.0625)
-    assert rows[0]["ground_hit"] == rows[0]["valid_signed_residual"] == 0
+    assert rows[0]["ground_hit"] == 400
+    assert rows[0]["valid_signed_residual"] == 399  # One low-alpha pixel has no saved GS depth.
     selected = audit_dir / "frame_000001"
     assert not (audit_dir / "frame_000000").exists()
     assert imageio.imread(selected / "gray_background_preview.png").shape == (height, width, 3)
+    assert (selected / "textured_tls_visibility.png").is_file()
+    assert (selected / "textured_legacy_visibility.png").is_file()
     with pytest.raises(ValueError, match="frame indices"):
-        _audit_episode(episode, output, tmp_path / "invalid", [2], ground, tex, {}, background="white")
+        _audit_episode(
+            episode, output, tmp_path / "invalid", [2], ground, tex, {}, background="white"
+        )
 
 
 def test_interpolate_tum_pose_linear_and_slerp():
@@ -314,3 +332,59 @@ def test_intersect_ground_surface_and_obstacle_safe_ground_texture():
     assert masks["foreground_protected"][17, 10]
     assert not masks["foreground_protected"][17, 16]
 
+    # Three pixels share the same bad GS expected depth. Only the pixel with TLS
+    # support on the ground is restored. A TLS curb must also override a late GS depth.
+    gs_depth[17, 16:18] = 1.5
+    returns = (
+        np.array([[10, 17], [16, 17], [20, 17]]),
+        np.array([1.5, depth_m[17, 16], 2.8]),
+        np.array([0.59, 0.0, 0.23]),
+    )
+    repaired, repaired_depth, _ = _apply_ground_texture(
+        gs_rgb, gs_depth, gs_alpha, c2w, intr, ground, tex, tls_returns=returns, diagnostics=masks
+    )
+    assert masks["tls_ground_restored"][17, 16]
+    assert repaired[17, 16].tolist() == [200, 180, 160]
+    assert repaired_depth[17, 16] == pytest.approx(depth_m[17, 16])
+    assert repaired[17, 17].tolist() == [40, 40, 40]  # No TLS signal.
+    assert masks["tls_foreground_protected"][17, 20]
+    assert repaired[17, 20].tolist() == [40, 40, 40]
+    assert masks["foreground_protected"][17, 10]
+
+
+def test_tls_ground_visibility_handles_sparse_samples_and_silhouettes():
+    from wf.integrations.gsplat.replay import _tls_ground_visibility
+
+    depth = np.full((5, 10), 3.0)
+    depth[2, 6] = 4.0
+    pixels = np.array([[1, 2], [3, 2], [5, 2], [7, 2], [8, 1]])
+    ground, obstacle = _tls_ground_visibility(
+        depth, (pixels, np.array([3, 3, 3, 3, 2]), np.array([0, 0, 0, 0, 0.2]))
+    )
+    assert ground[2, 2]  # One missing pixel between adjacent consistent ground returns.
+    assert not ground[2, 6]  # Heightfield discontinuity.
+    assert not ground[2, 7]  # Ground immediately adjacent to a measured obstacle.
+    assert obstacle[2, 7]
+    assert not obstacle[:, 0].any()
+
+
+@pytest.mark.parametrize("slope", [0.025, 0.06])
+def test_ground_ray_hits_grazing_slope(slope):
+    ground = GroundSurface(np.array([[0.0, 0.0], [15 * slope, 15 * slope]]), (-1, 1, 0, 15))
+    pose = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0.45], [0, 0, 0, 1]])
+    intr = dict(fx=1.0, fy=1.0, cx=0.5, cy=0.46)
+    depth, hit = intersect_ground_surface(ground, pose, intr, 1, 1)
+    assert hit.item()
+    assert depth.item() == pytest.approx(0.45 / (0.04 + slope), abs=1e-5)
+
+
+def test_ground_ray_hits_nearest_triangle_from_outside_the_grid():
+    # A horizontal camera ray enters the grid and crosses two hills. The nearest
+    # intersection is on the upper triangle of the first cell.
+    heights = np.array([[0, 1, 0, 1, 0], [0, 2, 0, 2, 0]], dtype=float)
+    ground = GroundSurface(heights, (0, 4, 0, 1))
+    pose = np.array([[0, 0, 1, -0.1], [-1, 0, 0, 0.75], [0, -1, 0, 1.2], [0, 0, 0, 1]])
+    intr = dict(fx=1.0, fy=1.0, cx=0.5, cy=0.5)
+    depth, hit = intersect_ground_surface(ground, pose, intr, 1, 1)
+    assert hit.item()
+    assert depth.item() == pytest.approx(0.1 + 1.2 / 2, abs=1e-5)
