@@ -36,15 +36,25 @@ def _apply_ground_texture(
     *,
     ground_range_m: float = 10.0,
     photo_weight: float = 1.0,
+    diagnostics: dict[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Blend calibrated photo ground texture onto unobstructed TLS ground pixels."""
     height, width = rgb.shape[:2]
     g_depth, g_hit = intersect_ground_surface(
         ground, c2w, intrinsics, width, height, max_depth_m=ground_range_m
     )
+    if diagnostics is not None:
+        diagnostics.update(
+            ground_depth_m=g_depth,
+            ground_hit=g_hit,
+            atlas_covered=np.zeros_like(g_hit),
+            foreground_protected=np.zeros_like(g_hit),
+        )
     if not np.any(g_hit):
         return rgb, gs_depth, gs_alpha
     photo_rgb, covered = texture.project(g_depth, g_hit, c2w, intrinsics)
+    if diagnostics is not None:
+        diagnostics["atlas_covered"] = covered
     if not np.any(covered):
         return rgb, gs_depth, gs_alpha
 
@@ -64,6 +74,8 @@ def _apply_ground_texture(
         h_above = pts[:, 2] - ground.height_at(pts[:, :2])
         is_obstacle = (~np.isfinite(h_above)) | (h_above > 0.22)
         keep[closer] = ~is_obstacle
+    if diagnostics is not None:
+        diagnostics["foreground_protected"][y[~keep], x[~keep]] = True
 
     if not np.any(keep):
         return rgb, gs_depth, gs_alpha
@@ -334,6 +346,15 @@ def render_episode(
     return result
 
 
+def _ground_assets(tls_scene: Path) -> tuple[Path, GroundSurface]:
+    graph = load_json(tls_scene / "scene_graph.json")
+    capture = Path(graph["extra"]["raw_capture_dir"])
+    if not capture.is_dir():
+        capture = tls_scene.parent.parent / "raw_captures" / capture.name
+    terrain = tls_scene / graph["extra"]["terrain_spec_relpath"]
+    return capture, load_ground_surface(terrain.parent, load_json(terrain))
+
+
 def replay(scene: Path, rollout: Path, tls_scene: Path, output: Path, params: dict) -> dict:
     import torch
 
@@ -362,13 +383,8 @@ def replay(scene: Path, rollout: Path, tls_scene: Path, output: Path, params: di
         rasterize_mode = (
             str(model["rasterize_mode"].item()) if "rasterize_mode" in model.files else "classic"
         )
-    graph = load_json(tls_scene / "scene_graph.json")
-    capture = Path(graph["extra"]["raw_capture_dir"])
-    if not capture.is_dir():
-        capture = tls_scene.parent.parent / "raw_captures" / capture.name
+    capture, ground = _ground_assets(tls_scene)
     tls_points = np.load(capture / "tls" / "cropped_local.npy").astype(np.float32)
-    terrain = tls_scene / graph["extra"]["terrain_spec_relpath"]
-    ground = load_ground_surface(terrain.parent, load_json(terrain))
 
     ground_texture, ground_texture_stats = None, None
     ground_range_m = float(params.get("ground_range_m", 10.0))

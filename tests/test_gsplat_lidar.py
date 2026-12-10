@@ -195,6 +195,8 @@ def test_streamed_raw_depth_and_robot_replay(tmp_path):
     imageio = pytest.importorskip("imageio.v2")
     pytest.importorskip("imageio_ffmpeg")
     h5py = pytest.importorskip("h5py")
+    from wf.integrations.gs2d.ground_texture import GroundTexture
+    from wf.integrations.gsplat.audit_ground import _audit_episode
     from wf.integrations.gsplat.replay import render_episode
 
     episode = tmp_path / "ep_00000"
@@ -237,6 +239,17 @@ def test_streamed_raw_depth_and_robot_replay(tmp_path):
     with h5py.File(output / "background_depth.h5", "r") as rendered:
         assert np.isnan(rendered["cam_front/depth_m"][0, 12, 17])
     assert (output / "sync_demo.mp4").stat().st_size > 0
+    audit_dir = tmp_path / "ground_audit"
+    tex = GroundTexture(np.zeros((2, 2, 3), dtype=np.uint8), np.ones((2, 2), bool), ground.bounds_xy)
+    rows = _audit_episode(episode, output, audit_dir, [1], ground, tex, {}, background="white")
+    assert rows[0]["frame"] == 1
+    assert rows[0]["seconds"] == pytest.approx(0.0625)
+    assert rows[0]["ground_hit"] == rows[0]["valid_signed_residual"] == 0
+    selected = audit_dir / "frame_000001"
+    assert not (audit_dir / "frame_000000").exists()
+    assert imageio.imread(selected / "gray_background_preview.png").shape == (height, width, 3)
+    with pytest.raises(ValueError, match="frame indices"):
+        _audit_episode(episode, output, tmp_path / "invalid", [2], ground, tex, {}, background="white")
 
 
 def test_interpolate_tum_pose_linear_and_slerp():
@@ -287,8 +300,9 @@ def test_intersect_ground_surface_and_obstacle_safe_ground_texture():
     # Place a genuine vertical wall at (v=17, u=10) at distance 1.5 m -> world z = 1.0 - 1.5*(5.5/20) = 0.5875 m (>0.22 m!)
     gs_depth[17, 10] = 1.5
     gs_alpha = np.ones((24, 32), dtype=np.float32)
+    masks = {}
     out_rgb, out_depth, _ = _apply_ground_texture(
-        gs_rgb, gs_depth, gs_alpha, c2w, intr, ground, tex, ground_range_m=10.0, photo_weight=1.0
+        gs_rgb, gs_depth, gs_alpha, c2w, intr, ground, tex, diagnostics=masks
     )
     # Unobstructed ground pixel at (17, 16) receives photo texture & exact TLS ground depth.
     assert out_rgb[17, 16].tolist() == [200, 180, 160]
@@ -296,4 +310,7 @@ def test_intersect_ground_surface_and_obstacle_safe_ground_texture():
     # Raised obstacle pixel at (17, 10) keeps original 3DGS wall color & depth!
     assert out_rgb[17, 10].tolist() == [40, 40, 40]
     assert out_depth[17, 10] == pytest.approx(1.5)
+    assert masks["ground_hit"][17, 10] and masks["atlas_covered"][17, 10]
+    assert masks["foreground_protected"][17, 10]
+    assert not masks["foreground_protected"][17, 16]
 
