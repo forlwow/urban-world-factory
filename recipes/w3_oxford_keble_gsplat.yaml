@@ -52,6 +52,7 @@ steps:
       ground_range_m: 10.0
       ground_texel_m: 0.02
       ground_photo_weight: 1.0
+      tls_ground_max_gap_px: 3
   - id: replay_b
     op: gsplat.replay
     inputs_from: [train_b, rollout]

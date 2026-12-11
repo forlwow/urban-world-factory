@@ -14,8 +14,10 @@ from wf.core.artifacts import ArtifactRecord
 from wf.core.storage import write_json
 from wf.integrations.gs2d.ground_texture import GroundTexture, build_ground_texture
 from wf.integrations.gsplat.replay import (
+    _TLS_GAP_CHOICES,
     _apply_ground_texture,
     _ground_assets,
+    _GroundEvidence,
     _project_tls_returns,
     _resolve_photo_capture,
 )
@@ -31,6 +33,15 @@ _MASK_COLORS = {
     "ground_hit_without_atlas": (230, 155, 35),
     "atlas_covered_unprotected": (40, 190, 110),
     "foreground_protected": (228, 55, 78),
+}
+_EVIDENCE_COLORS = {
+    _GroundEvidence.OUTSIDE_GROUND: (0, 0, 0),
+    _GroundEvidence.NO_RETURN: (100, 110, 125),
+    _GroundEvidence.HEIGHT_MISMATCH: (240, 150, 40),
+    _GroundEvidence.DEPTH_MISMATCH: (160, 90, 215),
+    _GroundEvidence.DIRECT_GROUND: (40, 190, 110),
+    _GroundEvidence.INTERPOLATED_GROUND: (50, 180, 225),
+    _GroundEvidence.FOREGROUND_GUARD: (228, 55, 78),
 }
 
 
@@ -81,7 +92,7 @@ def _write_frame(
     covered, protected, hit = (
         masks[key] for key in ("atlas_covered", "foreground_protected", "ground_hit")
     )
-    return {
+    counts = {
         "pixels": int(depth.size),
         "ground_hit": int(hit.sum()),
         "ground_hit_without_atlas": int((hit & ~covered).sum()),
@@ -93,6 +104,17 @@ def _write_frame(
         "valid_signed_residual": int(valid.sum()),
         "in_front_of_ground_by_0_15m": int((residual < -0.15).sum()),
     }
+    evidence = masks.get("tls_ground_evidence")
+    if evidence is not None:
+        palette = np.array([_EVIDENCE_COLORS[reason] for reason in _GroundEvidence], dtype=np.uint8)
+        imageio.imwrite(output / "tls_ground_evidence.png", palette[evidence])
+        for reason in _GroundEvidence:
+            if reason == _GroundEvidence.OUTSIDE_GROUND:
+                continue
+            matched = covered & (evidence == reason)
+            counts[f"tls_evidence_{reason.name.lower()}"] = int(matched.sum())
+            counts[f"protected_{reason.name.lower()}"] = int((protected & matched).sum())
+    return counts
 
 
 def _audit_episode(
@@ -107,6 +129,7 @@ def _audit_episode(
     background: str | None,
     tls_points: np.ndarray | None = None,
     compare: bool = False,
+    tls_ground_max_gap_px: int = 3,
 ) -> list[dict]:
     camera = "cam_front"
     intrinsics = load_json(episode / "meta.json")["extra"]["camera_intrinsics"][camera]
@@ -152,7 +175,11 @@ def _audit_episode(
             masks = {}
             inputs = (rgb, depth, alpha, c2w, intrinsics, ground, texture)
             repaired, _, _ = _apply_ground_texture(
-                *inputs, tls_returns=returns, diagnostics=masks, **texture_params
+                *inputs,
+                tls_returns=returns,
+                tls_ground_max_gap_px=tls_ground_max_gap_px,
+                diagnostics=masks,
+                **texture_params,
             )
             frame_dir = output / f"frame_{frame:06d}"
             counts = _write_frame(
@@ -179,6 +206,23 @@ def _audit_episode(
                 counts["legacy_foreground_protected"] = int(
                     legacy_masks["foreground_protected"].sum()
                 )
+                if returns is not None and tls_ground_max_gap_px > 1:
+                    gap1_masks = {}
+                    gap1, _, _ = _apply_ground_texture(
+                        *inputs,
+                        tls_returns=returns,
+                        tls_ground_max_gap_px=1,
+                        diagnostics=gap1_masks,
+                        **texture_params,
+                    )
+                    gap1_protected = gap1_masks["foreground_protected"]
+                    extra = gap1_protected & ~masks["foreground_protected"]
+                    imageio.imwrite(frame_dir / "textured_tls_gap1.png", gap1)
+                    imageio.imwrite(
+                        frame_dir / "tls_gap_restored.png", extra.astype(np.uint8) * 255
+                    )
+                    counts["gap1_foreground_protected"] = int(gap1_protected.sum())
+                    counts["tls_extra_gap_restored"] = int(extra.sum())
             result.append({"frame": frame, "seconds": float(stamps[frame] - stamps[0]), **counts})
     return result
 
@@ -195,8 +239,9 @@ def main() -> None:
     parser.add_argument(
         "--compare",
         action="store_true",
-        help="Compare legacy and TLS visibility on exact ground geometry",
+        help="Export legacy, selected TLS and one-pixel TLS gap comparisons",
     )
+    parser.add_argument("--tls-ground-max-gap-px", type=int, choices=_TLS_GAP_CHOICES, default=3)
     args = parser.parse_args()
     frames = sorted(set(args.frames))
     if frames[0] < 0:
@@ -252,6 +297,7 @@ def main() -> None:
                     background=background,
                     tls_points=tls_points,
                     compare=args.compare,
+                    tls_ground_max_gap_px=args.tls_ground_max_gap_px,
                 )
             write_json(
                 stage / "summary.json",
@@ -259,10 +305,14 @@ def main() -> None:
                     "run_id": manifest["run_id"],
                     "camera": "cam_front",
                     "mask_colors_rgb": _MASK_COLORS,
+                    "tls_ground_evidence_colors_rgb": {
+                        reason.name.lower(): color for reason, color in _EVIDENCE_COLORS.items()
+                    },
+                    "tls_ground_max_gap_px": args.tls_ground_max_gap_px,
                     "depth_encoding": "millimeters; 0 means invalid; clipped to 65.535 m",
                     "residual": "GS expected depth minus TLS-derived ground depth; red negative, blue positive",
                     "gray_preview": "approximate gray compositing from decoded RGB and saved alpha",
-                    "visibility_comparison": "Both renders use exact ground geometry; only foreground protection differs"
+                    "visibility_comparison": "All renders share exact ground geometry; TLS gap comparisons also share the same TLS projection"
                     if args.compare
                     else None,
                     "groups": results,

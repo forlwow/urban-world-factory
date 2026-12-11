@@ -264,6 +264,9 @@ def test_streamed_raw_depth_and_robot_replay(tmp_path):
     assert imageio.imread(selected / "gray_background_preview.png").shape == (height, width, 3)
     assert (selected / "textured_tls_visibility.png").is_file()
     assert (selected / "textured_legacy_visibility.png").is_file()
+    assert (selected / "textured_tls_gap1.png").is_file()
+    assert (selected / "tls_ground_evidence.png").is_file()
+    assert rows[0]["tls_extra_gap_restored"] == 0
     with pytest.raises(ValueError, match="frame indices"):
         _audit_episode(
             episode, output, tmp_path / "invalid", [2], ground, tex, {}, background="white"
@@ -366,6 +369,41 @@ def test_tls_ground_visibility_handles_sparse_samples_and_silhouettes():
     assert not ground[2, 7]  # Ground immediately adjacent to a measured obstacle.
     assert obstacle[2, 7]
     assert not obstacle[:, 0].any()
+
+
+def test_tls_gap_bridges_only_continuous_supported_road():
+    from wf.integrations.gsplat.replay import _GroundEvidence, _tls_ground_visibility
+
+    depth = np.full((22, 9), 3.0)
+    depth[11, 3] = 4.0
+    atlas = np.ones(depth.shape, dtype=bool)
+    atlas[14, 3] = False
+    measured = [(x, row, 3.0, 0) for row in range(2, 20, 3) for x in (1, 5)]
+    measured.extend([
+        (3, 5, 3.0, 0.1),  # Height conflict on the route between measurements.
+        (3, 8, 4.0, 0),  # Depth conflict.
+        (3, 16, 2.0, 0.2),  # Foreground guard crosses into row 17.
+        (1, 20, 3.0, 0),
+        (6, 20, 3.0, 0),  # Four missing pixels, exceeding the configured gap.
+    ])
+    points = np.array(measured)
+    returns = (points[:, :2].astype(int), points[:, 2], points[:, 3])
+    evidence = {}
+    one, _ = _tls_ground_visibility(depth, returns, max_gap_px=1, atlas_covered=atlas)
+    three, guard = _tls_ground_visibility(
+        depth, returns, max_gap_px=3, atlas_covered=atlas, diagnostics=evidence
+    )
+    assert not one[2, 2:5].any()
+    assert three[2, 2:5].all()
+    assert not three[[5, 8, 11, 14, 17, 20], 2:5].any()
+    assert guard[17, 3]
+    reason = evidence["tls_ground_evidence"]
+    assert reason[2, 1] == _GroundEvidence.DIRECT_GROUND
+    assert reason[2, 3] == _GroundEvidence.INTERPOLATED_GROUND
+    assert reason[5, 3] == _GroundEvidence.HEIGHT_MISMATCH
+    assert reason[8, 3] == _GroundEvidence.DEPTH_MISMATCH
+    assert reason[11, 3] == _GroundEvidence.NO_RETURN
+    assert reason[17, 3] == _GroundEvidence.FOREGROUND_GUARD
 
 
 @pytest.mark.parametrize("slope", [0.025, 0.06])

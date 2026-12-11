@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from contextlib import ExitStack
+from enum import IntEnum
 from pathlib import Path
 
 import h5py
@@ -24,6 +25,17 @@ from wf.native.render_geometry import (
 _CAMERAS = ("cam_front", "cam_back", "cam_left", "cam_right", "third_person")
 _SPLAT_KEYS = ("means", "scales", "quats", "opacities", "sh0", "shN")
 _TLSReturns = tuple[np.ndarray, np.ndarray, np.ndarray]
+_TLS_GAP_CHOICES = (1, 3)
+
+
+class _GroundEvidence(IntEnum):
+    OUTSIDE_GROUND = 0
+    NO_RETURN = 1
+    HEIGHT_MISMATCH = 2
+    DEPTH_MISMATCH = 3
+    DIRECT_GROUND = 4
+    INTERPOLATED_GROUND = 5
+    FOREGROUND_GUARD = 6
 
 
 def _project_tls_returns(tls_points, c2w, intr, width, height, ground) -> _TLSReturns:
@@ -32,8 +44,34 @@ def _project_tls_returns(tls_points, c2w, intr, width, height, ground) -> _TLSRe
     return pixels, depth, xyz[:, 2] - ground.height_at(xyz[:, :2])
 
 
+def _fill_ground_gaps(direct, passable, ground_depth, tolerance, *, max_gap_px):
+    """Bridge short gaps between two measured endpoints along each image axis."""
+    result = np.zeros_like(direct)
+    for seeds, allowed, depth, limits, filled in (
+        (direct, passable, ground_depth, tolerance, result),
+        (direct.T, passable.T, ground_depth.T, tolerance.T, result.T),
+    ):
+        edges = np.abs(np.diff(depth, axis=1)) <= np.minimum(limits[:, :-1], limits[:, 1:])
+        width = seeds.shape[1]
+        for gap in range(1, min(max_gap_px, width - 2) + 1):
+            count = width - gap - 1
+            bracketed = seeds[:, :count] & seeds[:, gap + 1 :]
+            for offset in range(gap + 1):
+                bracketed &= edges[:, offset : offset + count]
+            for offset in range(1, gap + 1):
+                bracketed &= allowed[:, offset : offset + count]
+            for offset in range(1, gap + 1):
+                filled[:, offset : offset + count] |= bracketed
+    return result & ~direct
+
+
 def _tls_ground_visibility(
-    ground_depth: np.ndarray, returns: _TLSReturns
+    ground_depth: np.ndarray,
+    returns: _TLSReturns,
+    *,
+    max_gap_px: int = 3,
+    atlas_covered: np.ndarray | None = None,
+    diagnostics: dict[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Classify directly measured ground and nearby foreground at the texture boundary."""
     pixels, depth, height_above_ground = returns
@@ -42,31 +80,18 @@ def _tls_ground_visibility(
     # Both pixel quantization and heightfield error grow at grazing angles.
     depth_tolerance = 0.10 + 0.025 * ground_depth
     tolerance = depth_tolerance[y, x]
-    on_surface = (np.abs(height_above_ground) <= 0.05) & (
-        np.abs(depth - surface_depth) <= tolerance
-    )
+    height_matches = np.abs(height_above_ground) <= 0.05
+    depth_matches = np.abs(depth - surface_depth) <= tolerance
+    on_surface = height_matches & depth_matches
     in_front = (depth < surface_depth - tolerance) & (
         (height_above_ground > 0.05) | ~np.isfinite(height_above_ground)
     )
     measured = np.zeros(ground_depth.shape, dtype=bool)
     measured[y, x] = True
-    supported = np.zeros_like(measured)
-    supported[y[on_surface], x[on_surface]] = True
+    direct = np.zeros_like(measured)
+    direct[y[on_surface], x[on_surface]] = True
     foreground = np.zeros_like(measured)
     foreground[y[in_front], x[in_front]] = True
-
-    # Interpolate only a single unmeasured pixel between two consistent ground returns.
-    bracketed = np.zeros_like(measured)
-    adjacent = np.abs(np.diff(ground_depth, axis=1)) <= np.minimum(
-        depth_tolerance[:, :-1], depth_tolerance[:, 1:]
-    )
-    bracketed[:, 1:-1] |= supported[:, :-2] & supported[:, 2:] & adjacent[:, :-1] & adjacent[:, 1:]
-    adjacent = np.abs(np.diff(ground_depth, axis=0)) <= np.minimum(
-        depth_tolerance[:-1, :], depth_tolerance[1:, :]
-    )
-    bracketed[1:-1, :] |= supported[:-2, :] & supported[2:, :] & adjacent[:-1, :] & adjacent[1:, :]
-    supported |= ~measured & bracketed
-    supported &= np.isfinite(ground_depth)
 
     # Keep a one-pixel guard at measured silhouettes, including diagonal neighbors.
     near_foreground = foreground.copy()
@@ -75,7 +100,28 @@ def _tls_ground_visibility(
     protected = near_foreground.copy()
     protected[1:, :] |= near_foreground[:-1, :]
     protected[:-1, :] |= near_foreground[1:, :]
-    return supported & ~protected, protected
+    valid = np.isfinite(ground_depth)
+    passable = valid & (~measured | direct) & ~protected
+    if atlas_covered is not None:
+        passable &= atlas_covered
+    # A conflicting observation or an atlas hole is a barrier. Filled pixels never seed a bridge.
+    interpolated = _fill_ground_gaps(
+        direct & passable, passable, ground_depth, depth_tolerance, max_gap_px=max_gap_px
+    )
+    interpolated &= ~measured
+    if diagnostics is not None:
+        evidence = np.zeros(measured.shape, dtype=np.uint8)
+        evidence[valid] = _GroundEvidence.NO_RETURN
+        evidence[y[~height_matches], x[~height_matches]] = _GroundEvidence.HEIGHT_MISMATCH
+        evidence[y[height_matches & ~depth_matches], x[height_matches & ~depth_matches]] = (
+            _GroundEvidence.DEPTH_MISMATCH
+        )
+        evidence[direct] = _GroundEvidence.DIRECT_GROUND
+        evidence[interpolated] = _GroundEvidence.INTERPOLATED_GROUND
+        evidence[protected] = _GroundEvidence.FOREGROUND_GUARD
+        evidence[~valid] = _GroundEvidence.OUTSIDE_GROUND
+        diagnostics["tls_ground_evidence"] = evidence
+    return (direct | interpolated) & ~protected, protected
 
 
 def _apply_ground_texture(
@@ -90,6 +136,7 @@ def _apply_ground_texture(
     ground_range_m: float = 10.0,
     photo_weight: float = 1.0,
     tls_returns: _TLSReturns | None = None,
+    tls_ground_max_gap_px: int = 3,
     diagnostics: dict[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Blend calibrated photo ground texture onto unobstructed TLS ground pixels."""
@@ -131,7 +178,13 @@ def _apply_ground_texture(
         is_obstacle = (~np.isfinite(h_above)) | (h_above > 0.22)
         keep[closer] = ~is_obstacle
     if tls_returns is not None:
-        supported, protected = _tls_ground_visibility(g_depth, tls_returns)
+        supported, protected = _tls_ground_visibility(
+            g_depth,
+            tls_returns,
+            max_gap_px=tls_ground_max_gap_px,
+            atlas_covered=covered,
+            diagnostics=diagnostics,
+        )
         if diagnostics is not None:
             restored = ~keep & supported[y, x]
             diagnostics["tls_ground_restored"][y[restored], x[restored]] = True
@@ -234,8 +287,11 @@ def render_episode(
     ground_texture_stats: dict | None = None,
     ground_range_m: float = 10.0,
     ground_photo_weight: float = 1.0,
+    tls_ground_max_gap_px: int = 3,
 ) -> dict:
     """Stream raw backgrounds, depth, and third-person composite (plus optional ground texture) to disk."""
+    if tls_ground_max_gap_px not in _TLS_GAP_CHOICES:
+        raise ValueError(f"tls_ground_max_gap_px must be one of {_TLS_GAP_CHOICES}")
     output.mkdir(parents=True, exist_ok=True)
     meta = load_json(episode / "meta.json")
     intrinsics = meta["extra"]["camera_intrinsics"]
@@ -349,6 +405,7 @@ def render_episode(
                         ground_range_m=ground_range_m,
                         photo_weight=ground_photo_weight,
                         tls_returns=tls_returns,
+                        tls_ground_max_gap_px=tls_ground_max_gap_px,
                     )
                 if fg_depth is not None:
                     fg_rgb = np.asarray(reader.get_next_data())
@@ -450,6 +507,7 @@ def replay(scene: Path, rollout: Path, tls_scene: Path, output: Path, params: di
     ground_texture, ground_texture_stats = None, None
     ground_range_m = float(params.get("ground_range_m", 10.0))
     ground_photo_weight = float(params.get("ground_photo_weight", 1.0))
+    tls_ground_max_gap_px = params.get("tls_ground_max_gap_px", 3)
     if params.get("ground_texture", False):
         from wf.integrations.gs2d.ground_texture import build_ground_texture
 
@@ -458,6 +516,7 @@ def replay(scene: Path, rollout: Path, tls_scene: Path, output: Path, params: di
             photo_capture, ground, texel_size_m=float(params.get("ground_texel_m", 0.02))
         )
         ground_texture_stats["raw_capture_dir"] = str(photo_capture)
+        ground_texture_stats["tls_ground_max_gap_px"] = tls_ground_max_gap_px
 
     @torch.no_grad()
     def render_frame(c2w, intr, width, height):
@@ -486,6 +545,7 @@ def replay(scene: Path, rollout: Path, tls_scene: Path, output: Path, params: di
             ground_texture_stats=ground_texture_stats,
             ground_range_m=ground_range_m,
             ground_photo_weight=ground_photo_weight,
+            tls_ground_max_gap_px=tls_ground_max_gap_px,
         )
         for episode in episodes
     }
