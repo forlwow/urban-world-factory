@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from contextlib import ExitStack
+from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
 
@@ -24,8 +25,17 @@ from wf.native.render_geometry import (
 
 _CAMERAS = ("cam_front", "cam_back", "cam_left", "cam_right", "third_person")
 _SPLAT_KEYS = ("means", "scales", "quats", "opacities", "sh0", "shN")
-_TLSReturns = tuple[np.ndarray, np.ndarray, np.ndarray]
 _TLS_GAP_CHOICES = (1, 3)
+_WORLD_SUPPORT_RADIUS_M = 0.12
+_WORLD_SUPPORT_MAX_SPAN_PX = 24
+
+
+@dataclass(frozen=True)
+class _TLSReturns:
+    pixels: np.ndarray
+    depth_m: np.ndarray
+    height_above_ground_m: np.ndarray
+    world_xyz: np.ndarray | None = None
 
 
 class _GroundEvidence(IntEnum):
@@ -36,12 +46,18 @@ class _GroundEvidence(IntEnum):
     DIRECT_GROUND = 4
     INTERPOLATED_GROUND = 5
     FOREGROUND_GUARD = 6
+    WORLD_GROUND = 7
 
 
 def _project_tls_returns(tls_points, c2w, intr, width, height, ground) -> _TLSReturns:
     pixels, depth, indices = project_mobile_depth(tls_points, c2w, intr, width, height)
     xyz = tls_points[indices]
-    return pixels, depth, xyz[:, 2] - ground.height_at(xyz[:, :2])
+    return _TLSReturns(pixels, depth, xyz[:, 2] - ground.height_at(xyz[:, :2]), xyz)
+
+
+def _tls_depth_tolerance(ground_depth: np.ndarray) -> np.ndarray:
+    # Both pixel quantization and heightfield error grow at grazing angles.
+    return 0.10 + 0.025 * ground_depth
 
 
 def _fill_ground_gaps(direct, passable, ground_depth, tolerance, *, max_gap_px):
@@ -65,20 +81,105 @@ def _fill_ground_gaps(direct, passable, ground_depth, tolerance, *, max_gap_px):
     return result & ~direct
 
 
+def _ground_paths_are_clear(start_px, end_px, start_xy, end_xy, ground, passable, depth, tolerance):
+    """Check the whole projected segment and the terrain along the metric segment."""
+    offset = end_px - start_px
+    span = np.max(np.abs(offset), axis=1)
+    steps = np.arange(1 + span.max())
+    fraction = np.minimum(steps / np.maximum(span[:, None], 1), 1)
+    x, y = (
+        np.rint(start_px[:, None] + fraction[..., None] * offset[:, None])
+        .astype(np.intp)
+        .transpose(2, 0, 1)
+    )
+    path_depth = depth[y, x]
+    limits = tolerance[y, x]
+    clear = passable[y, x].all(axis=1) & (
+        np.abs(np.diff(path_depth, axis=1)) <= np.minimum(limits[:, :-1], limits[:, 1:])
+    ).all(axis=1)
+
+    # A curb can be shallow in camera Z but abrupt in world height. Reject paths
+    # whose terrain does not follow the local grade between the two endpoints.
+    fractions = np.linspace(0, 1, 7)
+    xy = start_xy[:, None] + fractions[None, :, None] * (end_xy - start_xy)[:, None]
+    z = ground.height_at(xy)
+    grade = z[:, :1] + fractions * (z[:, -1:] - z[:, :1])
+    run = np.linalg.norm(end_xy - start_xy, axis=1)
+    return (
+        clear & (np.abs(z - grade) <= 0.03).all(axis=1) & (np.abs(z[:, -1] - z[:, 0]) <= 0.5 * run)
+    )
+
+
+def _world_ground_support(
+    ground, c2w, intrinsics, depth, tolerance, passable, candidates, seed_px, seed_xy
+):
+    """Restore unmeasured ground bracketed by nearby visible TLS samples in world XY."""
+    from scipy.spatial import cKDTree
+
+    result = np.zeros_like(candidates)
+    yy, xx = np.nonzero(candidates)
+    if not len(xx) or len(seed_xy) < 2:
+        return result
+    tree = cKDTree(seed_xy)
+    fx, fy, cx, cy = (intrinsics[key] for key in ("fx", "fy", "cx", "cy"))
+    neighbor_count = min(len(seed_xy), 24)
+    for begin in range(0, len(xx), 4096):
+        section = slice(begin, begin + 4096)
+        x, y = xx[section], yy[section]
+        px = np.column_stack((x, y))
+        ray = np.column_stack(((x + 0.5 - cx) / fx, (y + 0.5 - cy) / fy, np.ones(len(x))))
+        xy = (ray @ c2w[:2, :3].T) * depth[y, x, None] + c2w[:2, 3]
+        distance, neighbor = tree.query(
+            xy, k=neighbor_count, distance_upper_bound=_WORLD_SUPPORT_RADIUS_M
+        )
+        neighbor = np.minimum(neighbor, len(seed_xy) - 1)
+        offset = seed_xy[neighbor] - xy[:, None]
+        screen_span = np.max(np.abs(seed_px[neighbor] - px[:, None]), axis=2)
+        close = (
+            (distance > 1e-6) & np.isfinite(distance) & (screen_span <= _WORLD_SUPPORT_MAX_SPAN_PX)
+        )
+        clear_sides = []
+        for axis, sign in ((0, -1), (0, 1), (1, -1), (1, 1)):
+            side = close & (sign * offset[..., axis] > np.abs(offset[..., 1 - axis]))
+            selected = np.flatnonzero(np.any(side, axis=1))
+            clear = np.zeros(len(x), dtype=bool)
+            if len(selected):
+                nearest = neighbor[selected, np.argmax(side[selected], axis=1)]
+                clear[selected] = _ground_paths_are_clear(
+                    px[selected],
+                    seed_px[nearest],
+                    xy[selected],
+                    seed_xy[nearest],
+                    ground,
+                    passable,
+                    depth,
+                    tolerance,
+                )
+            clear_sides.append(clear)
+        left, right, down, up = clear_sides
+        result[y, x] = (left & right) | (down & up)
+    return result
+
+
 def _tls_ground_visibility(
     ground_depth: np.ndarray,
     returns: _TLSReturns,
     *,
     max_gap_px: int = 3,
     atlas_covered: np.ndarray | None = None,
+    world_geometry: tuple[GroundSurface, np.ndarray, dict[str, float]] | None = None,
+    blocked_by_gs: np.ndarray | None = None,
     diagnostics: dict[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Classify directly measured ground and nearby foreground at the texture boundary."""
-    pixels, depth, height_above_ground = returns
+    pixels, depth, height_above_ground = (
+        returns.pixels,
+        returns.depth_m,
+        returns.height_above_ground_m,
+    )
     x, y = pixels.T
     surface_depth = ground_depth[y, x]
-    # Both pixel quantization and heightfield error grow at grazing angles.
-    depth_tolerance = 0.10 + 0.025 * ground_depth
+    depth_tolerance = _tls_depth_tolerance(ground_depth)
     tolerance = depth_tolerance[y, x]
     height_matches = np.abs(height_above_ground) <= 0.05
     depth_matches = np.abs(depth - surface_depth) <= tolerance
@@ -109,6 +210,18 @@ def _tls_ground_visibility(
         direct & passable, passable, ground_depth, depth_tolerance, max_gap_px=max_gap_px
     )
     interpolated &= ~measured
+    world_supported = np.zeros_like(measured)
+    if world_geometry is not None and blocked_by_gs is not None and returns.world_xyz is not None:
+        seed = on_surface & passable[y, x]
+        world_supported = _world_ground_support(
+            *world_geometry,
+            ground_depth,
+            depth_tolerance,
+            passable,
+            blocked_by_gs & passable & ~measured & ~interpolated,
+            pixels[seed],
+            returns.world_xyz[seed, :2],
+        )
     if diagnostics is not None:
         evidence = np.zeros(measured.shape, dtype=np.uint8)
         evidence[valid] = _GroundEvidence.NO_RETURN
@@ -118,10 +231,11 @@ def _tls_ground_visibility(
         )
         evidence[direct] = _GroundEvidence.DIRECT_GROUND
         evidence[interpolated] = _GroundEvidence.INTERPOLATED_GROUND
+        evidence[world_supported] = _GroundEvidence.WORLD_GROUND
         evidence[protected] = _GroundEvidence.FOREGROUND_GUARD
         evidence[~valid] = _GroundEvidence.OUTSIDE_GROUND
         diagnostics["tls_ground_evidence"] = evidence
-    return (direct | interpolated) & ~protected, protected
+    return (direct | interpolated | world_supported) & ~protected, protected
 
 
 def _apply_ground_texture(
@@ -137,6 +251,7 @@ def _apply_ground_texture(
     photo_weight: float = 1.0,
     tls_returns: _TLSReturns | None = None,
     tls_ground_max_gap_px: int = 3,
+    tls_world_support: bool = True,
     diagnostics: dict[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Blend calibrated photo ground texture onto unobstructed TLS ground pixels."""
@@ -178,11 +293,15 @@ def _apply_ground_texture(
         is_obstacle = (~np.isfinite(h_above)) | (h_above > 0.22)
         keep[closer] = ~is_obstacle
     if tls_returns is not None:
+        blocked_by_gs = np.zeros_like(covered)
+        blocked_by_gs[y, x] = ~keep
         supported, protected = _tls_ground_visibility(
             g_depth,
             tls_returns,
             max_gap_px=tls_ground_max_gap_px,
             atlas_covered=covered,
+            world_geometry=(ground, c2w, intrinsics) if tls_world_support else None,
+            blocked_by_gs=blocked_by_gs,
             diagnostics=diagnostics,
         )
         if diagnostics is not None:
@@ -368,7 +487,9 @@ def render_episode(
                 )
                 # TLS references use the same camera matrix as the visual renderer (always raw 3DGS).
                 tls_returns = _project_tls_returns(tls_points, c2w, intr, width, height, ground)
-                pixels, reference, height_above_ground = tls_returns
+                pixels = tls_returns.pixels
+                reference = tls_returns.depth_m
+                height_above_ground = tls_returns.height_above_ground_m
                 ground_hits = np.abs(height_above_ground) <= 0.15
                 stats, errors = _measure(
                     depth, alpha, pixels, reference, ground_hits, fg_depth, depth_bias_m

@@ -15,15 +15,20 @@ from wf.core.storage import write_json
 from wf.integrations.gs2d.ground_texture import GroundTexture, build_ground_texture
 from wf.integrations.gsplat.replay import (
     _TLS_GAP_CHOICES,
+    _WORLD_SUPPORT_MAX_SPAN_PX,
+    _WORLD_SUPPORT_RADIUS_M,
     _apply_ground_texture,
     _ground_assets,
     _GroundEvidence,
     _project_tls_returns,
     _resolve_photo_capture,
+    _tls_depth_tolerance,
+    _TLSReturns,
 )
 from wf.native.oxford_spires_lidar import load_json
 from wf.native.render_geometry import (
     GroundSurface,
+    intersect_ground_rays,
     physics_scene_for_rollout,
     validate_scene_alignment,
 )
@@ -42,6 +47,7 @@ _EVIDENCE_COLORS = {
     _GroundEvidence.DIRECT_GROUND: (40, 190, 110),
     _GroundEvidence.INTERPOLATED_GROUND: (50, 180, 225),
     _GroundEvidence.FOREGROUND_GUARD: (228, 55, 78),
+    _GroundEvidence.WORLD_GROUND: (240, 220, 60),
 }
 
 
@@ -117,6 +123,60 @@ def _write_frame(
     return counts
 
 
+def _write_tls_depth_audit(
+    output: Path,
+    returns: _TLSReturns,
+    masks: dict[str, np.ndarray],
+    ground: GroundSurface,
+    c2w: np.ndarray,
+    intrinsics: dict[str, float],
+    ground_range_m: float,
+) -> dict[str, int]:
+    """Measure quantization error with exact rays at the original continuous TLS projections."""
+    x, y = returns.pixels.T
+    selected = masks["atlas_covered"][y, x]
+    pixels = returns.pixels[selected]
+    x, y = pixels.T
+    xyz = returns.world_xyz[selected]
+    camera = (xyz - c2w[:3, 3]) @ c2w[:3, :3]
+    focal = [intrinsics["fx"], intrinsics["fy"]]
+    principal = [intrinsics["cx"], intrinsics["cy"]]
+    projected = camera[:, :2] / camera[:, 2, None] * focal + principal
+    fractional_depth = intersect_ground_rays(
+        ground, c2w, intrinsics, projected, max_depth_m=ground_range_m
+    )
+    center_depth = masks["ground_depth_m"][y, x]
+    tls_depth = returns.depth_m[selected]
+    center_residual = tls_depth - center_depth
+    fractional_residual = tls_depth - fractional_depth
+    protected = masks["foreground_protected"][y, x]
+    evidence = masks["tls_ground_evidence"][y, x]
+    np.savez_compressed(
+        output / "tls_depth_residuals.npz",
+        pixel_xy=pixels,
+        projected_xy=projected,
+        world_xyz_m=xyz,
+        tls_depth_m=tls_depth,
+        height_above_ground_m=returns.height_above_ground_m[selected],
+        center_ground_depth_m=center_depth,
+        subpixel_ground_depth_m=fractional_depth,
+        center_residual_m=center_residual,
+        subpixel_residual_m=fractional_residual,
+        protected=protected,
+        evidence=evidence,
+    )
+    mismatch = protected & (evidence == _GroundEvidence.DEPTH_MISMATCH)
+    subpixel_hit = np.isfinite(fractional_depth)
+    subpixel_matches = np.abs(fractional_residual) <= _tls_depth_tolerance(fractional_depth)
+    return {
+        "protected_depth_mismatch_subpixel_matches": int((mismatch & subpixel_matches).sum()),
+        "protected_depth_mismatch_subpixel_still_mismatched": int(
+            (mismatch & subpixel_hit & ~subpixel_matches).sum()
+        ),
+        "protected_depth_mismatch_subpixel_no_hit": int((mismatch & ~subpixel_hit).sum()),
+    }
+
+
 def _audit_episode(
     episode: Path,
     replay: Path,
@@ -190,6 +250,18 @@ def _audit_episode(
                 masks,
                 white_background=background in ("white", "random"),
             )
+            if returns is not None and "tls_ground_evidence" in masks:
+                counts.update(
+                    _write_tls_depth_audit(
+                        frame_dir,
+                        returns,
+                        masks,
+                        ground,
+                        c2w,
+                        intrinsics,
+                        texture_params["ground_range_m"],
+                    )
+                )
             if compare:
                 legacy_masks = {}
                 legacy, _, _ = _apply_ground_texture(
@@ -206,17 +278,36 @@ def _audit_episode(
                 counts["legacy_foreground_protected"] = int(
                     legacy_masks["foreground_protected"].sum()
                 )
+                if returns is not None:
+                    pixel_masks = {}
+                    pixel_only, _, _ = _apply_ground_texture(
+                        *inputs,
+                        tls_returns=returns,
+                        tls_ground_max_gap_px=tls_ground_max_gap_px,
+                        tls_world_support=False,
+                        diagnostics=pixel_masks,
+                        **texture_params,
+                    )
+                    imageio.imwrite(frame_dir / "textured_tls_pixel_only.png", pixel_only)
+                    pixel_protected = pixel_masks["foreground_protected"]
+                    world_restored = pixel_protected & ~masks["foreground_protected"]
+                    imageio.imwrite(
+                        frame_dir / "tls_world_restored.png", world_restored.astype(np.uint8) * 255
+                    )
+                    counts["pixel_only_foreground_protected"] = int(pixel_protected.sum())
+                    counts["tls_world_restored_pixels"] = int(world_restored.sum())
                 if returns is not None and tls_ground_max_gap_px > 1:
                     gap1_masks = {}
                     gap1, _, _ = _apply_ground_texture(
                         *inputs,
                         tls_returns=returns,
                         tls_ground_max_gap_px=1,
+                        tls_world_support=False,
                         diagnostics=gap1_masks,
                         **texture_params,
                     )
                     gap1_protected = gap1_masks["foreground_protected"]
-                    extra = gap1_protected & ~masks["foreground_protected"]
+                    extra = gap1_protected & ~pixel_protected
                     imageio.imwrite(frame_dir / "textured_tls_gap1.png", gap1)
                     imageio.imwrite(
                         frame_dir / "tls_gap_restored.png", extra.astype(np.uint8) * 255
@@ -239,7 +330,7 @@ def main() -> None:
     parser.add_argument(
         "--compare",
         action="store_true",
-        help="Export legacy, selected TLS and one-pixel TLS gap comparisons",
+        help="Export legacy, pixel-only and world-space TLS comparisons",
     )
     parser.add_argument("--tls-ground-max-gap-px", type=int, choices=_TLS_GAP_CHOICES, default=3)
     args = parser.parse_args()
@@ -309,10 +400,13 @@ def main() -> None:
                         reason.name.lower(): color for reason, color in _EVIDENCE_COLORS.items()
                     },
                     "tls_ground_max_gap_px": args.tls_ground_max_gap_px,
+                    "tls_world_support_radius_m": _WORLD_SUPPORT_RADIUS_M,
+                    "tls_world_support_max_span_px": _WORLD_SUPPORT_MAX_SPAN_PX,
                     "depth_encoding": "millimeters; 0 means invalid; clipped to 65.535 m",
                     "residual": "GS expected depth minus TLS-derived ground depth; red negative, blue positive",
+                    "tls_depth_residuals": "Nearest TLS returns at atlas-covered pixels. Signed residuals are TLS camera Z minus the exact heightfield hit at the pixel center or TLS projection. Subpixel results are diagnostic only.",
                     "gray_preview": "approximate gray compositing from decoded RGB and saved alpha",
-                    "visibility_comparison": "All renders share exact ground geometry; TLS gap comparisons also share the same TLS projection"
+                    "visibility_comparison": "All renders share exact ground geometry and TLS comparisons use identical projected returns. The pixel-only render isolates the effect of world-space support."
                     if args.compare
                     else None,
                     "groups": results,

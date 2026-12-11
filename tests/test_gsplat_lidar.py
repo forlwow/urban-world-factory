@@ -265,8 +265,12 @@ def test_streamed_raw_depth_and_robot_replay(tmp_path):
     assert (selected / "textured_tls_visibility.png").is_file()
     assert (selected / "textured_legacy_visibility.png").is_file()
     assert (selected / "textured_tls_gap1.png").is_file()
+    assert (selected / "textured_tls_pixel_only.png").is_file()
     assert (selected / "tls_ground_evidence.png").is_file()
+    assert (selected / "tls_world_restored.png").is_file()
+    assert (selected / "tls_depth_residuals.npz").is_file()
     assert rows[0]["tls_extra_gap_restored"] == 0
+    assert rows[0]["tls_world_restored_pixels"] == 0
     with pytest.raises(ValueError, match="frame indices"):
         _audit_episode(
             episode, output, tmp_path / "invalid", [2], ground, tex, {}, background="white"
@@ -289,7 +293,7 @@ def test_interpolate_tum_pose_linear_and_slerp():
 
 def test_intersect_ground_surface_and_obstacle_safe_ground_texture():
     from wf.integrations.gs2d.ground_texture import GroundTexture
-    from wf.integrations.gsplat.replay import _apply_ground_texture
+    from wf.integrations.gsplat.replay import _apply_ground_texture, _TLSReturns
 
     # Flat ground at z=0.0; camera at (0, 0, 1.0) looking forward (+X) with OpenCV axes:
     # +x_cam -> -Y_world, +y_cam -> -Z_world, +z_cam -> +X_world.
@@ -338,7 +342,7 @@ def test_intersect_ground_surface_and_obstacle_safe_ground_texture():
     # Three pixels share the same bad GS expected depth. Only the pixel with TLS
     # support on the ground is restored. A TLS curb must also override a late GS depth.
     gs_depth[17, 16:18] = 1.5
-    returns = (
+    returns = _TLSReturns(
         np.array([[10, 17], [16, 17], [20, 17]]),
         np.array([1.5, depth_m[17, 16], 2.8]),
         np.array([0.59, 0.0, 0.23]),
@@ -356,13 +360,13 @@ def test_intersect_ground_surface_and_obstacle_safe_ground_texture():
 
 
 def test_tls_ground_visibility_handles_sparse_samples_and_silhouettes():
-    from wf.integrations.gsplat.replay import _tls_ground_visibility
+    from wf.integrations.gsplat.replay import _tls_ground_visibility, _TLSReturns
 
     depth = np.full((5, 10), 3.0)
     depth[2, 6] = 4.0
     pixels = np.array([[1, 2], [3, 2], [5, 2], [7, 2], [8, 1]])
     ground, obstacle = _tls_ground_visibility(
-        depth, (pixels, np.array([3, 3, 3, 3, 2]), np.array([0, 0, 0, 0, 0.2]))
+        depth, _TLSReturns(pixels, np.array([3, 3, 3, 3, 2]), np.array([0, 0, 0, 0, 0.2]))
     )
     assert ground[2, 2]  # One missing pixel between adjacent consistent ground returns.
     assert not ground[2, 6]  # Heightfield discontinuity.
@@ -372,7 +376,7 @@ def test_tls_ground_visibility_handles_sparse_samples_and_silhouettes():
 
 
 def test_tls_gap_bridges_only_continuous_supported_road():
-    from wf.integrations.gsplat.replay import _GroundEvidence, _tls_ground_visibility
+    from wf.integrations.gsplat.replay import _GroundEvidence, _tls_ground_visibility, _TLSReturns
 
     depth = np.full((22, 9), 3.0)
     depth[11, 3] = 4.0
@@ -387,7 +391,7 @@ def test_tls_gap_bridges_only_continuous_supported_road():
         (6, 20, 3.0, 0),  # Four missing pixels, exceeding the configured gap.
     ])
     points = np.array(measured)
-    returns = (points[:, :2].astype(int), points[:, 2], points[:, 3])
+    returns = _TLSReturns(points[:, :2].astype(int), points[:, 2], points[:, 3])
     evidence = {}
     one, _ = _tls_ground_visibility(depth, returns, max_gap_px=1, atlas_covered=atlas)
     three, guard = _tls_ground_visibility(
@@ -404,6 +408,109 @@ def test_tls_gap_bridges_only_continuous_supported_road():
     assert reason[8, 3] == _GroundEvidence.DEPTH_MISMATCH
     assert reason[11, 3] == _GroundEvidence.NO_RETURN
     assert reason[17, 3] == _GroundEvidence.FOREGROUND_GUARD
+
+
+def test_world_ground_support_restores_sparse_ground_without_crossing_a_curb():
+    from wf.integrations.gs2d.ground_texture import GroundTexture
+    from wf.integrations.gsplat.replay import (
+        _apply_ground_texture,
+        _GroundEvidence,
+        _tls_ground_visibility,
+        _TLSReturns,
+    )
+
+    ground = GroundSurface(np.zeros((2, 2)), (-5, 5, 0, 12))
+    pose = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0.45], [0, 0, 0, 1]])
+    intr = dict(fx=100.0, fy=20.0, cx=40.0, cy=30.0)
+    tex = GroundTexture(np.full((2, 2, 3), 200, np.uint8), np.ones((2, 2), bool), ground.bounds_xy)
+    rgb = np.full((60, 80, 3), 40, np.uint8)
+    gs_depth = np.full(rgb.shape[:2], 0.50)
+    gs_alpha = np.ones_like(gs_depth)
+    pixels = np.array([[32, 35], [44, 35]])
+    depth = np.full(2, 0.45 * intr["fy"] / 5.5)
+    xyz = np.column_stack(
+        ((pixels[:, 0] + 0.5 - intr["cx"]) / intr["fx"] * depth, depth, np.zeros(2))
+    )
+    returns = _TLSReturns(pixels, depth, np.zeros(2), xyz)
+    masks = {}
+    inputs = (rgb, gs_depth, gs_alpha, pose, intr, ground, tex)
+    repaired, repaired_depth, _ = _apply_ground_texture(
+        *inputs, tls_returns=returns, diagnostics=masks
+    )
+    assert repaired[35, 38].tolist() == [200, 200, 200]
+    assert repaired_depth[35, 38] == pytest.approx(depth[0])
+    assert masks["tls_ground_evidence"][35, 38] == _GroundEvidence.WORLD_GROUND
+    assert masks["foreground_protected"][35, 29]  # No measurements on both sides.
+    assert masks["foreground_protected"][35, 36]  # The right return is more than 0.12 m away.
+    pixel_only, _, _ = _apply_ground_texture(*inputs, tls_returns=returns, tls_world_support=False)
+    assert pixel_only[35, 38].tolist() == [40, 40, 40]
+
+    atlas = masks["atlas_covered"].copy()
+    atlas[35, 35] = False
+    blocked = np.zeros_like(atlas)
+    blocked[35, 38] = True
+    supported, _ = _tls_ground_visibility(
+        masks["ground_depth_m"],
+        returns,
+        atlas_covered=atlas,
+        world_geometry=(ground, pose, intr),
+        blocked_by_gs=blocked,
+    )
+    assert not supported[35, 38]
+
+    curb = _TLSReturns(
+        np.vstack((pixels, [34, 35])),
+        np.r_[depth, 0.7],
+        np.array([0.0, 0.0, 0.2575]),
+        np.vstack((xyz, [-0.0385, 0.7, 0.2575])),
+    )
+    repaired, _, _ = _apply_ground_texture(*inputs, tls_returns=curb, diagnostics=masks)
+    assert masks["tls_foreground_protected"][35, 34]
+    assert not masks["tls_foreground_protected"][35, 38]
+    assert repaired[35, 38].tolist() == [40, 40, 40]  # The path, not the target, meets the guard.
+
+
+def test_tls_depth_audit_separates_pixel_quantization_from_surface_mismatch(tmp_path):
+    from wf.integrations.gs2d.ground_texture import GroundTexture
+    from wf.integrations.gsplat.audit_ground import _write_tls_depth_audit
+    from wf.integrations.gsplat.replay import _apply_ground_texture, _project_tls_returns
+
+    ground = GroundSurface(np.zeros((2, 2)), (-5, 5, 0, 12))
+    pose = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0.45], [0, 0, 0, 1]])
+    intr = dict(fx=40.0, fy=40.0, cx=20.0, cy=16.12)
+    tex = GroundTexture(np.full((2, 2, 3), 200, np.uint8), np.ones((2, 2), bool), ground.bounds_xy)
+    image_xy = np.array([[13.2, 18.1], [20.2, 18.1], [27.2, 17.8]])
+    z = np.array([0, 0.04, 0.045])
+    axial = (0.45 - z) * intr["fy"] / (image_xy[:, 1] - intr["cy"])
+    xyz = np.column_stack(((image_xy[:, 0] - intr["cx"]) / intr["fx"] * axial, axial, z))
+    returns = _project_tls_returns(
+        xyz, pose, [intr[k] for k in ("fx", "fy", "cx", "cy")], 40, 30, ground
+    )
+    rgb = np.full((30, 40, 3), 40, np.uint8)
+    gs_depth = np.full(rgb.shape[:2], 1.5)
+    masks = {}
+    _apply_ground_texture(
+        rgb,
+        gs_depth,
+        np.ones_like(gs_depth),
+        pose,
+        intr,
+        ground,
+        tex,
+        tls_returns=returns,
+        diagnostics=masks,
+    )
+    counts = _write_tls_depth_audit(tmp_path, returns, masks, ground, pose, intr, 10.0)
+    assert counts == {
+        "protected_depth_mismatch_subpixel_matches": 1,
+        "protected_depth_mismatch_subpixel_still_mismatched": 1,
+        "protected_depth_mismatch_subpixel_no_hit": 1,
+    }
+    with np.load(tmp_path / "tls_depth_residuals.npz") as data:
+        np.testing.assert_allclose(data["projected_xy"], image_xy)
+        assert data["subpixel_residual_m"][0] == pytest.approx(0.0)
+        assert data["subpixel_residual_m"][1] == pytest.approx(-0.04 * 40 / (18.1 - 16.12))
+        assert np.isnan(data["subpixel_residual_m"][2])
 
 
 @pytest.mark.parametrize("slope", [0.025, 0.06])

@@ -147,10 +147,34 @@ def intersect_ground_surface(
     max_depth_m: float = 10.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Find the first hit on the two triangles per heightfield cell in camera-Z meters."""
-    u = (np.arange(width, dtype=np.float64) + 0.5 - intrinsics["cx"]) / intrinsics["fx"]
-    v = (np.arange(height, dtype=np.float64) + 0.5 - intrinsics["cy"]) / intrinsics["fy"]
-    dx, dy = np.meshgrid(u, v)
-    directions = np.column_stack((dx.ravel(), dy.ravel(), np.ones(width * height))) @ c2w[:3, :3].T
+    u, v = np.meshgrid(np.arange(width) + 0.5, np.arange(height) + 0.5)
+    depth = intersect_ground_rays(
+        ground,
+        c2w,
+        intrinsics,
+        np.column_stack((u.ravel(), v.ravel())),
+        min_depth_m=min_depth_m,
+        max_depth_m=max_depth_m,
+    ).reshape(height, width)
+    return depth, np.isfinite(depth)
+
+
+def intersect_ground_rays(
+    ground: GroundSurface,
+    c2w: np.ndarray,
+    intrinsics: dict[str, float],
+    pixels_xy: np.ndarray,
+    *,
+    min_depth_m: float = 0.1,
+    max_depth_m: float = 10.0,
+) -> np.ndarray:
+    """Intersect arbitrary image coordinates, including subpixel coordinates, with the heightfield."""
+    rays = np.ones((len(pixels_xy), 3), dtype=np.float64)
+    rays[:, :2] = (pixels_xy - [intrinsics["cx"], intrinsics["cy"]]) / [
+        intrinsics["fx"],
+        intrinsics["fy"],
+    ]
+    directions = rays @ c2w[:3, :3].T
     origin = c2w[:3, 3].astype(np.float64, copy=True)
     grid = ground.heights_m
     rows, cols = grid.shape
@@ -221,8 +245,7 @@ def intersect_ground_surface(
         enter[active[advance]] = np.maximum(start[advance], crossing[advance]) + eps
         active = active[advance]
 
-    depth = depth.reshape(height, width)
-    return depth, np.isfinite(depth)
+    return depth
 
 
 def load_ground_surface(spec_dir: Path, spec: dict[str, Any]) -> GroundSurface:
