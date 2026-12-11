@@ -266,11 +266,14 @@ def test_streamed_raw_depth_and_robot_replay(tmp_path):
     assert (selected / "textured_legacy_visibility.png").is_file()
     assert (selected / "textured_tls_gap1.png").is_file()
     assert (selected / "textured_tls_pixel_only.png").is_file()
+    assert (selected / "textured_tls_world_only.png").is_file()
     assert (selected / "tls_ground_evidence.png").is_file()
     assert (selected / "tls_world_restored.png").is_file()
+    assert (selected / "tls_far_return_restored.png").is_file()
     assert (selected / "tls_depth_residuals.npz").is_file()
     assert rows[0]["tls_extra_gap_restored"] == 0
     assert rows[0]["tls_world_restored_pixels"] == 0
+    assert rows[0]["tls_far_return_restored_pixels"] == 0
     with pytest.raises(ValueError, match="frame indices"):
         _audit_episode(
             episode, output, tmp_path / "invalid", [2], ground, tex, {}, background="white"
@@ -468,6 +471,59 @@ def test_world_ground_support_restores_sparse_ground_without_crossing_a_curb():
     assert masks["tls_foreground_protected"][35, 34]
     assert not masks["tls_foreground_protected"][35, 38]
     assert repaired[35, 38].tolist() == [40, 40, 40]  # The path, not the target, meets the guard.
+
+
+def test_far_tls_return_does_not_block_independently_measured_near_ground():
+    from wf.integrations.gs2d.ground_texture import GroundTexture
+    from wf.integrations.gsplat.replay import (
+        _apply_ground_texture,
+        _GroundEvidence,
+        _project_tls_returns,
+    )
+
+    # The camera sees a flat road before a drop. A return from the lower road
+    # projects to a pixel whose ray already hit the higher road.
+    pose = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0.45], [0, 0, 0, 1]])
+    intr = dict(fx=100.0, fy=20.0, cx=40.0, cy=30.0)
+    ground = GroundSurface(
+        np.repeat(np.where(np.arange(61)[:, None] < 20, 0.0, -0.20), 2, axis=1),
+        (-2, 2, 0, 6),
+    )
+    tex = GroundTexture(np.full((2, 2, 3), 200, np.uint8), np.ones((2, 2), bool), ground.bounds_xy)
+    rgb = np.full((60, 80, 3), 40, np.uint8)
+    gs_depth = np.full(rgb.shape[:2], 0.50)
+    inputs = (rgb, gs_depth, np.ones_like(gs_depth), pose, intr, ground, tex)
+
+    def tls_points(px, z):
+        px, z = np.asarray(px), np.asarray(z)
+        axial = (0.45 - z) * intr["fy"] / (px[:, 1] - intr["cy"])
+        return np.column_stack(((px[:, 0] - intr["cx"]) / intr["fx"] * axial, axial, z))
+
+    def run(points, diagnostics, **kwargs):
+        returns = _project_tls_returns(
+            points, pose, [intr[k] for k in ("fx", "fy", "cx", "cy")], 80, 60, ground
+        )
+        return _apply_ground_texture(
+            *inputs, tls_returns=returns, diagnostics=diagnostics, **kwargs
+        )
+
+    points = tls_points([[39.1, 35.4], [40.1, 35.4], [41.1, 35.4]], [0, -0.20, 0])
+    old, _, _ = run(points, {}, tls_recover_before_far_return=False)
+    assert old[35, 40].tolist() == [40] * 3
+    masks = {}
+    repaired, depth, _ = run(points, masks)
+    assert repaired[35, 40].tolist() == [200] * 3
+    assert depth[35, 40] == pytest.approx(0.45 * 20 / 5.5)
+    assert masks["tls_ground_evidence"][35, 40] == _GroundEvidence.GROUND_BEFORE_FAR_RETURN
+    assert run(points[:2], {})[0][35, 40].tolist() == [40] * 3
+
+    # An independently measured, nearer obstacle overrides the farther return
+    # at the same pixel and still protects the adjacent ground.
+    foreground = tls_points([[40.1, 35.4]], [0.25])
+    guarded, depth, _ = run(np.vstack((points, foreground)), masks)
+    assert guarded[35, 39:42].tolist() == [[40] * 3] * 3
+    assert depth[35, 40] == 0.50
+    assert masks["tls_foreground_protected"][35, 39:42].all()
 
 
 def test_tls_depth_audit_separates_pixel_quantization_from_surface_mismatch(tmp_path):
