@@ -103,6 +103,11 @@ def main() -> None:
     parser.add_argument(
         "--resume", action="store_true", help="Reuse stages already completed for this run"
     )
+    parser.add_argument(
+        "--free-space-ab",
+        action="store_true",
+        help="Use the old LiDAR B as A, add mobile free-space loss to B and audit both replays",
+    )
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.run_id) or args.gpu < 0:
         parser.error("Supply a plain run folder name and a nonnegative GPU index")
@@ -110,6 +115,11 @@ def main() -> None:
     data_root = DataRootManager()
     recipe = Recipe.from_yaml(_RECIPE)
     steps = {step.id: step for step in recipe.steps}
+    if args.free_space_ab:
+        steps["train_a"].params.update(steps["train_b"].params)
+        steps["train_b"].params["free_space_weight"] = 0.04
+        for suffix in ("a", "b"):
+            steps[f"replay_{suffix}"].params["audit_free_space"] = True
     try:
         existing_run = data_root.runs_dir / args.run_id
         if (existing_run / "manifest.json").exists():

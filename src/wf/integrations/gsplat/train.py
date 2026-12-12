@@ -15,29 +15,61 @@ from gsplat.strategy import MCMCStrategy
 from pytorch_msssim import ssim
 from scipy.spatial import cKDTree
 
+from wf.integrations.gsplat.free_space import CUTS_M, prefix_loss, supported_rays
 from wf.native.oxford_spires_lidar import load_json
 
 _SH0 = 0.28209479177387814
 
 
-def render(splats, c2w, camera, width, height, sh_degree, *, rasterize_mode: str = "antialiased"):
+def render(
+    splats,
+    c2w,
+    camera,
+    width,
+    height,
+    sh_degree,
+    *,
+    rasterize_mode: str = "antialiased",
+    near=0.05,
+    far=100.0,
+    alpha_only=False,
+):
     return rasterization(
         means=splats["means"],
         quats=splats["quats"],
         scales=splats["scales"].exp(),
         opacities=splats["opacities"].sigmoid(),
-        colors=torch.cat((splats["sh0"], splats["shN"]), dim=1),
+        colors=splats["means"][:, :1]
+        if alpha_only
+        else torch.cat((splats["sh0"], splats["shN"]), dim=1),
         viewmats=torch.linalg.inv(c2w)[None],
         Ks=camera[None],
         width=width,
         height=height,
-        sh_degree=sh_degree,
+        sh_degree=None if alpha_only else sh_degree,
         packed=True,
-        near_plane=0.05,
-        far_plane=100.0,
-        render_mode="RGB+ED",
+        near_plane=near,
+        far_plane=far,
+        render_mode="D" if alpha_only else "RGB+ED",
         rasterize_mode=rasterize_mode,
     )
+
+
+def _check_prefix_gradient():
+    """Check the actual gsplat wheel before trusting an alpha-only training signal."""
+    pose = torch.eye(4, device="cuda")
+    k = torch.tensor([[30.0, 0.0, 16.0], [0.0, 30.0, 16.0], [0.0, 0.0, 1.0]], device="cuda")
+    logits = torch.zeros(2, device="cuda", requires_grad=True)
+    probe = dict(
+        means=torch.tensor([[0.0, 0.0, 1.0], [0.0, 0.0, 3.0]], device="cuda"),
+        scales=torch.full((2, 3), math.log(0.1), device="cuda"),
+        quats=torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 2, device="cuda"),
+        opacities=logits,
+    )
+    alpha = render(probe, pose, k, 32, 32, 0, far=2.0, alpha_only=True)[1]
+    grad = torch.autograd.grad(alpha.sum(), logits)[0]
+    if not (torch.isfinite(grad).all() and grad[0] > 0 and grad[1] == 0):
+        raise RuntimeError("gsplat failed the 2 m clipped alpha gradient check")
 
 
 def composite_background(rgb, alpha, background: str, *, eval_mode: bool = False):
@@ -186,6 +218,9 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
     iterations = int(params["iterations"])
     max_points = int(params["max_points"])
     depth_weight = float(params["depth_weight"])
+    free_weight = float(params.get("free_space_weight", 0))
+    if not math.isfinite(free_weight) or free_weight < 0:
+        raise ValueError("free_space_weight must be finite and nonnegative")
     depth_max_m = float(params.get("depth_max_m", 15.0))
     refine_stop = int(params.get("refine_stop_iter", min(int(iterations * 0.75), 25_000)))
     depth_start = int(params.get("depth_start_iter", min(500, iterations // 5)))
@@ -204,7 +239,9 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
         or not math.isfinite(depth_max_m)
         or depth_max_m <= 0.25
     ):
-        raise ValueError("depth_weight must be finite/nonnegative and depth_max_m must exceed 0.25 m")
+        raise ValueError(
+            "depth_weight must be finite/nonnegative and depth_max_m must exceed 0.25 m"
+        )
     if not 0 <= refine_stop <= iterations or not 0 <= depth_start < depth_stop <= iterations:
         raise ValueError("Invalid refine_stop_iter, depth_start_iter, or depth_stop_iter")
     if background not in ("white", "black", "random"):
@@ -216,7 +253,7 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
     if (
         not train_ids
         or not test_ids
-        or (depth_weight and not any(entries[i]["depth"] for i in train_ids))
+        or ((depth_weight or free_weight) and not any(entries[i]["depth"] for i in train_ids))
     ):
         raise ValueError("Empty training/holdout split or missing mobile LiDAR targets")
     train_slot = {frame_idx: slot for slot, frame_idx in enumerate(train_ids)}
@@ -232,6 +269,8 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
         # Resolve weights before training; keep the model on the CPU until evaluation.
         perceptual = lpips.LPIPS(net="alex")
 
+    if free_weight:
+        _check_prefix_gradient()
     rng = np.random.default_rng(seed)
     torch.cuda.reset_peak_memory_stats()
     splats = _initialize(capture, degree, seed)
@@ -266,6 +305,9 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
     state = strategy.initialize_state()
     order = np.empty(0, dtype=np.int64)
     supervised_steps = 0
+    prefix_steps = 0
+    prefix_rays = 0
+    prefix_sum = 0.0
     active_degree = 0
     for step in range(iterations):
         if step % len(train_ids) == 0:
@@ -297,6 +339,30 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
             d_loss = _depth_loss(values[..., 3], alpha, pixels, target, max_depth_m=depth_max_m)
             loss = loss + w_depth * d_loss
             supervised_steps += 1
+        # Cycle one clipped pass every other step. The ordinary depth loss
+        # anneals away, but weak empty-space supervision continues through cooldown.
+        offset = step - depth_start
+        if free_weight and offset >= 0 and offset % 2 == 0 and len(target):
+            cut = CUTS_M[(offset // 2) % len(CUTS_M)]
+            mask = supported_rays(pixels, target, height, width, cut, depth_max_m)
+            count = int(mask.sum())
+            if count >= 16:
+                early = render(
+                    splats,
+                    c2w,
+                    camera,
+                    width,
+                    height,
+                    active_degree,
+                    rasterize_mode=rasterize_mode,
+                    far=cut,
+                    alpha_only=True,
+                )[1]
+                penalty = prefix_loss(early, pixels, mask)
+                loss = loss + free_weight * penalty
+                prefix_steps += 1
+                prefix_rays += count
+                prefix_sum += float(penalty.detach()) * count
         loss.backward()
         for optimizer in optimizers.values():
             optimizer.step()
@@ -309,13 +375,17 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
             strategy.step_post_backward(
                 splats, optimizers, state, step, info, lr=scheduler.get_last_lr()[0]
             )
+        if free_weight and step == min(iterations - 1, depth_start + 500) and not prefix_steps:
+            raise RuntimeError(
+                "No supported free-space rays. Check mobile depth alignment and density."
+            )
         if step % 250 == 0 or step == iterations - 1:
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Nonfinite training loss at step {step}")
             print(
                 f"{step + 1}/{iterations} loss={float(loss.detach()):.5f} "
                 f"rgb={float(rgb_loss.detach()):.5f} depth={float(d_loss.detach()):.5f} "
-                f"w_d={w_depth:.4f} splats={len(splats['means'])}",
+                f"w_d={w_depth:.4f} free_steps={prefix_steps} splats={len(splats['means'])}",
                 flush=True,
             )
     if depth_weight and not supervised_steps:
@@ -350,6 +420,9 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
         ],
         "gaussians": len(tensors["means"]),
         "depth_supervised_steps": supervised_steps,
+        "free_space_steps": prefix_steps,
+        "free_space_rays": prefix_rays,
+        "mean_training_prefix_alpha": prefix_sum / prefix_rays if prefix_rays else None,
         "training_peak_reserved_bytes": train_peak,
         "peak_reserved_bytes": int(torch.cuda.max_memory_reserved()),
         "elapsed_seconds": round(time.monotonic() - start, 2),

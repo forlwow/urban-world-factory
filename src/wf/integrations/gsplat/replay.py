@@ -536,6 +536,7 @@ def render_episode(
     ground: GroundSurface,
     depth_bias_m: float,
     *,
+    audit_frame=None,
     ground_texture=None,
     ground_texture_stats: dict | None = None,
     ground_range_m: float = 10.0,
@@ -551,6 +552,7 @@ def render_episode(
     fps = meta["fps"]
     totals = {name: {} for name in cameras}
     histograms = {name: np.zeros(10_001, dtype=np.int64) for name in cameras}
+    audits = {}
     paths = {name: output / f"{name}_background.mp4" for name in cameras}
     composite = output / "third_person_composited.mp4"
     side_by_side = output / "sync_demo.mp4"
@@ -570,7 +572,13 @@ def render_episode(
             name: stack.enter_context(imageio.get_writer(str(path), **video_args))
             for name, path in paths.items()
         }
-        fg_depths, reader, merged_writer, sync_writer, sync_tex_writer = None, None, None, None, None
+        fg_depths, reader, merged_writer, sync_writer, sync_tex_writer = (
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
         if "third_person" in cameras:
             fg_depths = source["sensors/fg_depth_third_person"]
             if len(fg_depths) != len(timestamps):
@@ -621,6 +629,10 @@ def render_episode(
                 )
                 # TLS references use the same camera matrix as the visual renderer (always raw 3DGS).
                 tls_returns = _project_tls_returns(tls_points, c2w, intr, width, height, ground)
+                if audit_frame is not None and camera == "cam_front":
+                    audit = audit_frame(output, index, c2w, intr, rgb, tls_returns)
+                    if audit is not None:
+                        audits[str(index)] = audit
                 pixels = tls_returns.pixels
                 reference = tls_returns.depth_m
                 height_above_ground = tls_returns.height_above_ground_m
@@ -712,6 +724,7 @@ def render_episode(
         "frames": len(timestamps),
         "fps": fps,
         "videos": videos,
+        **({"prefix_alpha_by_frame": audits} if audits else {}),
         "views": {camera: _summary(totals[camera], histograms[camera]) for camera in cameras},
         **({"ground_texture": ground_texture_stats} if ground_texture_stats else {}),
     }
@@ -784,6 +797,34 @@ def replay(scene: Path, rollout: Path, tls_scene: Path, output: Path, params: di
         rgb = (rgb_t.clamp(0, 1) * 255).round().byte().cpu().numpy()
         return rgb, values[0, ..., 3].cpu().numpy(), alphas[0, ..., 0].cpu().numpy()
 
+    @torch.no_grad()
+    def audit_frame(output, index, c2w, intr, rgb, returns):
+        from wf.integrations.gsplat.free_space import AUDIT_FRAMES, audit_prefixes
+
+        if index not in AUDIT_FRAMES:
+            return None
+        pose = torch.as_tensor(c2w, dtype=torch.float32, device="cuda")
+        matrix = torch.tensor(camera_matrix(intr), dtype=torch.float32, device="cuda")
+        height, width = rgb.shape[:2]
+
+        def clipped(cut):
+            opts = dict(rasterize_mode=rasterize_mode)
+            args = (splats, pose, matrix, width, height, degree)
+            early = render(*args, **opts, far=cut, alpha_only=True)[1]
+            values, alpha, _ = render(*args, **opts, near=cut)
+            late = composite_background(values[0, ..., :3], alpha[0], background, eval_mode=True)
+            return early[0, ..., 0].cpu().numpy(), (
+                late.clamp(0, 1) * 255
+            ).round().byte().cpu().numpy()
+
+        return audit_prefixes(
+            output / "ground_audit_0009" / f"frame_{index:06d}",
+            rgb,
+            returns.pixels,
+            returns.depth_m,
+            clipped,
+        )
+
     episodes = sorted(path for path in rollout.glob("ep_*") if (path / "telemetry.h5").is_file())
     if not episodes:
         raise ValueError(f"No recorded episodes in {rollout}")
@@ -796,6 +837,7 @@ def replay(scene: Path, rollout: Path, tls_scene: Path, output: Path, params: di
             tls_points,
             ground,
             float(params["depth_bias_m"]),
+            audit_frame=audit_frame if params.get("audit_free_space") else None,
             ground_texture=ground_texture,
             ground_texture_stats=ground_texture_stats,
             ground_range_m=ground_range_m,
