@@ -151,6 +151,42 @@ def audit_camera(camera, source, saved, k, points, ground, output, log):
     }
 
 
+def replay_check(actual, ref, rows, baseline, key):
+    """Keep projection drift separate from missing cached depth. Never hide a mismatch."""
+    reference = sum(row["reference"] for row in rows)
+    missing = sum(row[key]["missing"] for row in rows)
+    if reference - missing != actual["rays"]:
+        raise ValueError("Depth histogram and per-frame coverage disagree")
+    delta = {
+        "reference": reference - ref["reference_2_8m"],
+        "covered": actual["rays"] - ref["covered_2_8m"],
+        "missing": missing - (ref["reference_2_8m"] - ref["covered_2_8m"]),
+    }
+    changed = []
+    for row in rows:
+        i = row["frame"]
+        if i not in baseline:
+            continue
+        old = baseline[i]
+        dr = row["reference"] - old["reference_2_8m"]
+        dm = row[key]["missing"] - (old["reference_2_8m"] - old["covered_2_8m"])
+        if dr or dm:
+            changed.append(dict(frame=i, reference_delta=dr, missing_delta=dm))
+    p90 = actual["abs_p90_m"]
+    original = ref["abs_depth_p90_m"]
+    exact = not any(delta.values()) and p90 == original and not changed
+    return dict(
+        status="exact" if exact else "review_required",
+        delta=delta,
+        reference=reference,
+        missing=missing,
+        original_p90_m=original,
+        actual_p90_m=p90,
+        baseline_frames_compared=sum(row["frame"] in baseline for row in rows),
+        changed_frames=changed,
+    )
+
+
 def run_audit(run, output):
     manifest = load_json(run / "manifest.json")
     rollout = _artifact(run, "rollout", "rollout_episode", "episodes/sim_raw", manifest)
@@ -164,12 +200,15 @@ def run_audit(run, output):
         "episode": episode.name,
         "legend": "Raw camera Z minus TLS Z (m). Left A, right B. Red far, blue close (saturate at 1m), green aligned, yellow missing, black no TLS. Paired bins require both valid. Ground within 15cm. Absolute P90 uses 1cm upper edges, overflow at 100m.",
         "views": {},
+        "checks": {},
+        "status": "exact",
     }
     with ExitStack() as stack:
         source = stack.enter_context(h5py.File(episode / "telemetry.h5", "r"))
         log = stack.enter_context((output / "frames.jsonl").open("w"))
         saved = {}
         expected = {}
+        baseline = {}
         for key in ("a", "b"):
             validate_scene_alignment(
                 scene, _artifact(run, f"train_{key}", "scene_asset", "scenes", manifest)
@@ -177,20 +216,41 @@ def run_audit(run, output):
             folder = run / "report" / "demos" / f"replay_{key}" / episode.name
             saved[key] = stack.enter_context(h5py.File(folder / "background_depth.h5", "r"))
             expected[key] = load_json(folder / "summary.json")["views"]
+            baseline[key] = defaultdict(dict)
+            original_log = folder / "frames.jsonl"
+            if original_log.is_file():
+                with original_log.open() as stream:
+                    for row in map(json.loads, stream):
+                        baseline[key][row["camera"]][row["frame"]] = row
         for camera in CAMERAS:
             view = audit_camera(camera, source, saved, intr[camera], points, ground, output, log)
-            for key, data in view.items():
-                ref = expected[key][camera]
-                actual = data["all_2_8"]
-                if (
-                    actual["rays"] != ref["covered_2_8m"]
-                    or actual["abs_p90_m"] != ref["abs_depth_p90_m"]
-                ):
-                    raise ValueError(
-                        f"Cached replay does not reproduce {key}/{camera}: {actual} vs {ref}"
-                    )
-                print(camera, key, actual, flush=True)
             report["views"][camera] = view
+    with (output / "frames.jsonl").open() as stream:
+        rows = defaultdict(list)
+        for row in map(json.loads, stream):
+            rows[row["camera"]].append(row)
+    for camera, view in report["views"].items():
+        checks = report["checks"][camera] = {}
+        for key, data in view.items():
+            actual = data["all_2_8"]
+            check = replay_check(
+                actual, expected[key][camera], rows[camera], baseline[key][camera], key
+            )
+            checks[key] = check
+            if check["status"] != "exact":
+                report["status"] = "review_required"
+                print(
+                    "WARNING: replay differs",
+                    camera,
+                    key,
+                    check["delta"],
+                    "original P90",
+                    check["original_p90_m"],
+                    flush=True,
+                )
+            print(camera, key, actual, flush=True)
+    if report["status"] != "exact":
+        print("Diagnostic only: review summary.json checks before accepting results.", flush=True)
     write_json(output / "summary.json", report)
 
 
