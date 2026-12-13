@@ -86,7 +86,11 @@ def compare(tls, samples, totals):
     for name, mask in masks.items():
         paired = shared & mask
         for key, e in errors.items():
-            totals[key][name].add(e[paired])
+            if key in ("a", "b"):
+                totals[key][name].add(e[paired])
+            if "baseline_b" in errors:
+                common = paired & np.isfinite(errors["baseline_b"])
+                totals[key]["three_way_" + name].add(e[common])
     return row, errors
 
 
@@ -187,7 +191,7 @@ def replay_check(actual, ref, rows, baseline, key):
     )
 
 
-def run_audit(run, output):
+def run_audit(run, output, baseline_b=None):
     manifest = load_json(run / "manifest.json")
     rollout = _artifact(run, "rollout", "rollout_episode", "episodes/sim_raw", manifest)
     scene = physics_scene_for_rollout(ArtifactRecord.from_dir(rollout))
@@ -209,11 +213,21 @@ def run_audit(run, output):
         saved = {}
         expected = {}
         baseline = {}
-        for key in ("a", "b"):
-            validate_scene_alignment(
-                scene, _artifact(run, f"train_{key}", "scene_asset", "scenes", manifest)
+        sources = {"a": (run, "a", manifest), "b": (run, "b", manifest)}
+        if baseline_b is not None:
+            prior = load_json(baseline_b / "manifest.json")
+            old_rollout = _artifact(
+                baseline_b, "rollout", "rollout_episode", "episodes/sim_raw", prior
             )
-            folder = run / "report" / "demos" / f"replay_{key}" / episode.name
+            if old_rollout.resolve() != rollout.resolve():
+                raise ValueError("Baseline uses a different rollout")
+            sources["baseline_b"] = (baseline_b, "b", prior)
+            report["baseline_b"] = baseline_b.name
+        for key, (root, group, meta) in sources.items():
+            validate_scene_alignment(
+                scene, _artifact(root, f"train_{group}", "scene_asset", "scenes", meta)
+            )
+            folder = root / "report" / "demos" / f"replay_{group}" / episode.name
             saved[key] = stack.enter_context(h5py.File(folder / "background_depth.h5", "r"))
             expected[key] = load_json(folder / "summary.json")["views"]
             baseline[key] = defaultdict(dict)
@@ -257,13 +271,15 @@ def run_audit(run, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, required=True)
-    run = parser.parse_args().run_dir.resolve()
+    parser.add_argument("--baseline-b", type=Path)
+    args = parser.parse_args()
+    run = args.run_dir.resolve()
     name = f"{run.name}_depth_0010"
     dest = run / f"{name}.tar"
     with TemporaryDirectory(dir=run) as tmp:
         output = Path(tmp) / "depth_0010"
         output.mkdir()
-        run_audit(run, output)
+        run_audit(run, output, args.baseline_b)
         archive = Path(tmp) / dest.name
         with tarfile.open(archive, "w") as tar:
             tar.add(output, arcname=output.name)

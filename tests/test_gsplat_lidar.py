@@ -54,7 +54,9 @@ def _capture_fixture(root: Path):
         dtype=np.float64,
     )
     # undist-clouds-image-synced.zip stores scans in the LiDAR frame (T_base_lidar = Rz(180 deg) + [0,0,0.124]).
-    points_lidar = np.column_stack((-points_base[:, 0], -points_base[:, 1], points_base[:, 2] - 0.124))
+    points_lidar = np.column_stack(
+        (-points_base[:, 0], -points_base[:, 1], points_base[:, 2] - 0.124)
+    )
     cameras = {1: CameraModel(1, "PINHOLE", 40, 32, [25, 25, 20, 16])}
     for path, frames in (
         (nvs / "colmap" / "sparse" / "0", original),
@@ -190,8 +192,24 @@ def test_cpu_recipe_and_resume(tmp_path, monkeypatch):
     assert manifest["steps"]["prepare"]["resumed_from_cache"]
     assert Path(manifest["steps"]["prepare"]["outputs"][kind.value], "seeds.npz").is_file()
 
+    def inspect_recipe(self, recipe, **kwargs):
+        params = {step.id: step.params for step in recipe.steps}
+        a, b = params["train_a"], params["train_b"]
+        assert a["depth_weight"] == b["depth_weight"] == 0.02
+        assert a["free_space_weight"] == b["free_space_weight"] == 0.04
+        assert a["surface_weight"] == 0 and b["surface_weight"] == 0.02
+        assert a["depth_floor"] == b["depth_floor"] == 0.005
+        assert a["depth_stop_iter"] == b["depth_stop_iter"] == _expected
+        raise StopIteration
 
-def test_streamed_raw_depth_and_robot_replay(tmp_path):
+    monkeypatch.setattr("wf.integrations.gsplat.run.DAGRunner.run", inspect_recipe)
+    for _expected, flags in [(20, ["--smoke"]), (30000, [])]:
+        monkeypatch.setattr("sys.argv", [*command[:-2], "test_surface", "--surface-ab", *flags])
+        with pytest.raises(StopIteration):
+            main()
+
+
+def test_streamed_raw_depth_and_robot_replay(tmp_path, monkeypatch):
     imageio = pytest.importorskip("imageio.v2")
     pytest.importorskip("imageio_ffmpeg")
     h5py = pytest.importorskip("h5py")
@@ -231,7 +249,18 @@ def test_streamed_raw_depth_and_robot_replay(tmp_path):
     points = np.array([[-0.2, 0.0, 4.0], [0.0, 0.0, 4.0], [0.2, 0.0, 4.0]])
     ground = GroundSurface(np.full((2, 2), 4.0), (-2, 2, -2, 2))
     output = tmp_path / "replay"
-    report = render_episode(episode, output, render_frame, cameras, points, ground, 0.02)
+    monkeypatch.setattr("wf.integrations.gsplat.surface_audit.AUDIT_FRAMES", (1,))
+
+    def probe(*args):
+        z = args[-1]
+        return z * 0, z * 0 + 1, z
+
+    report = render_episode(
+        episode, output, render_frame, cameras, points, ground, 0.02, surface_probe=probe
+    )
+    assert len((output / "surface_0011/frames.jsonl").read_text().splitlines()) == 4
+    for camera in cameras:
+        assert (output / "surface_0011" / f"{camera}_000001.npz").is_file()
     assert report["frames"] == 2
     assert report["views"]["third_person"]["occlusion_disagreement"] == 0
     assert report["views"]["cam_front"]["abs_depth_p90_m"] == 0.05

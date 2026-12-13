@@ -15,7 +15,13 @@ from gsplat.strategy import MCMCStrategy
 from pytorch_msssim import ssim
 from scipy.spatial import cKDTree
 
-from wf.integrations.gsplat.free_space import CUTS_M, prefix_loss, supported_rays
+from wf.integrations.gsplat.free_space import (
+    CUTS_M,
+    prefix_loss,
+    supported_rays,
+    surface_loss,
+    surface_window,
+)
 from wf.native.oxford_spires_lidar import load_json
 
 _SH0 = 0.28209479177387814
@@ -55,7 +61,7 @@ def render(
     )
 
 
-def _check_prefix_gradient():
+def _check_prefix_gradient(surface=False):
     """Check the actual gsplat wheel before trusting an alpha-only training signal."""
     pose = torch.eye(4, device="cuda")
     k = torch.tensor([[30.0, 0.0, 16.0], [0.0, 30.0, 16.0], [0.0, 0.0, 1.0]], device="cuda")
@@ -70,6 +76,16 @@ def _check_prefix_gradient():
     grad = torch.autograd.grad(alpha.sum(), logits)[0]
     if not (torch.isfinite(grad).all() and grad[0] > 0 and grad[1] == 0):
         raise RuntimeError("gsplat failed the 2 m clipped alpha gradient check")
+
+    if surface:
+
+        def at(cut):
+            return render(probe, pose, k, 32, 32, 0, far=cut, alpha_only=True)[1][0, 16, 16, 0]
+
+        check = surface_loss(at(2.75), at(3.25), 0.9)
+        grad = torch.autograd.grad(check, logits)[0]
+        if not (torch.isfinite(grad).all() and grad[0] > 0 and grad[1] < 0):
+            raise RuntimeError("Invalid gsplat surface interval gradients")
 
 
 def composite_background(rgb, alpha, background: str, *, eval_mode: bool = False):
@@ -170,13 +186,15 @@ def _depth_loss(depth, alpha, pixels, target, max_depth_m: float = 15.0):
     return (residual * confidence.detach() + 0.02 * (1.0 - confidence)).mean()
 
 
-def cosine_depth_weight(base_weight: float, step: int, start_iter: int, stop_iter: int) -> float:
-    """Cosine-anneal depth supervision to zero so late iterations recover fine RGB texture."""
+def cosine_depth_weight(
+    base_weight: float, step: int, start_iter: int, stop_iter: int, floor: float = 0.0
+) -> float:
+    """Cosine-anneal depth supervision to a configurable floor within the active interval."""
     if base_weight <= 0.0 or step < start_iter or step >= stop_iter:
         return 0.0
     span = max(1, stop_iter - start_iter)
     progress = (step - start_iter) / span
-    return base_weight * 0.5 * (1.0 + math.cos(math.pi * progress))
+    return floor + (base_weight - floor) * 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
 @torch.no_grad()
@@ -218,6 +236,13 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
     iterations = int(params["iterations"])
     max_points = int(params["max_points"])
     depth_weight = float(params["depth_weight"])
+    floor = float(params.get("depth_floor", 0))
+    surface_weight = float(params.get("surface_weight", 0))
+    minimum = float(params.get("surface_min_alpha", 0.5))
+    if not 0 <= floor <= depth_weight or not 0 < minimum <= 1:
+        raise ValueError("Invalid depth floor or surface alpha threshold")
+    if not math.isfinite(surface_weight) or surface_weight < 0:
+        raise ValueError("Invalid surface weight")
     free_weight = float(params.get("free_space_weight", 0))
     if not math.isfinite(free_weight) or free_weight < 0:
         raise ValueError("free_space_weight must be finite and nonnegative")
@@ -253,7 +278,10 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
     if (
         not train_ids
         or not test_ids
-        or ((depth_weight or free_weight) and not any(entries[i]["depth"] for i in train_ids))
+        or (
+            (depth_weight or free_weight or surface_weight)
+            and not any(entries[i]["depth"] for i in train_ids)
+        )
     ):
         raise ValueError("Empty training/holdout split or missing mobile LiDAR targets")
     train_slot = {frame_idx: slot for slot, frame_idx in enumerate(train_ids)}
@@ -269,8 +297,10 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
         # Resolve weights before training; keep the model on the CPU until evaluation.
         perceptual = lpips.LPIPS(net="alex")
 
-    if free_weight:
-        _check_prefix_gradient()
+    if params.get("expected_split") and [len(train_ids), len(test_ids)] != params["expected_split"]:
+        raise ValueError("Unexpected 0006 train/holdout split")
+    if free_weight or surface_weight:
+        _check_prefix_gradient(bool(surface_weight))
     rng = np.random.default_rng(seed)
     torch.cuda.reset_peak_memory_stats()
     splats = _initialize(capture, degree, seed)
@@ -305,6 +335,9 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
     state = strategy.initialize_state()
     order = np.empty(0, dtype=np.int64)
     supervised_steps = 0
+    surface_steps = surface_rays = 0
+    delta_sum = 0.0
+    surface_rng = np.random.default_rng(seed + 6)
     prefix_steps = 0
     prefix_rays = 0
     prefix_sum = 0.0
@@ -334,7 +367,7 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
             + 0.01 * (splats["opacities"].sigmoid().mean() + splats["scales"].exp().mean())
         )
         d_loss = loss.new_zeros(())
-        w_depth = cosine_depth_weight(depth_weight, step, depth_start, depth_stop)
+        w_depth = cosine_depth_weight(depth_weight, step, depth_start, depth_stop, floor)
         if w_depth > 0.0 and len(target):
             d_loss = _depth_loss(values[..., 3], alpha, pixels, target, max_depth_m=depth_max_m)
             loss = loss + w_depth * d_loss
@@ -363,6 +396,33 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
                 prefix_steps += 1
                 prefix_rays += count
                 prefix_sum += float(penalty.detach()) * count
+        # Stagger clipped pairs away from prefix passes to bound peak memory.
+        if surface_weight and offset >= 0 and offset % 4 == 1 and len(target):
+            window = surface_window(
+                pixels, target, height, width, depth_max_m, int(surface_rng.integers(2**31))
+            )
+            if window is not None:
+                lo, hi, selected = window
+                u, v = pixels[selected].T
+                if len(u) >= 4:
+                    before, after = [
+                        render(
+                            splats,
+                            c2w,
+                            camera,
+                            width,
+                            height,
+                            active_degree,
+                            rasterize_mode=rasterize_mode,
+                            far=cut,
+                            alpha_only=True,
+                        )[1][0, v, u, 0]
+                        for cut in (lo, hi)
+                    ]
+                    loss = loss + surface_weight * surface_loss(before, after, minimum)
+                    surface_steps += 1
+                    surface_rays += len(u)
+                    delta_sum += float((after - before).detach().sum())
         loss.backward()
         for optimizer in optimizers.values():
             optimizer.step()
@@ -375,6 +435,8 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
             strategy.step_post_backward(
                 splats, optimizers, state, step, info, lr=scheduler.get_last_lr()[0]
             )
+        if surface_weight and step == min(iterations - 1, depth_start + 500) and not surface_steps:
+            raise RuntimeError("No supported mobile surface intervals")
         if free_weight and step == min(iterations - 1, depth_start + 500) and not prefix_steps:
             raise RuntimeError(
                 "No supported free-space rays. Check mobile depth alignment and density."
@@ -385,7 +447,7 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
             print(
                 f"{step + 1}/{iterations} loss={float(loss.detach()):.5f} "
                 f"rgb={float(rgb_loss.detach()):.5f} depth={float(d_loss.detach()):.5f} "
-                f"w_d={w_depth:.4f} free_steps={prefix_steps} splats={len(splats['means'])}",
+                f"w_d={w_depth:.4f} free_steps={prefix_steps} surface_steps={surface_steps} splats={len(splats['means'])}",
                 flush=True,
             )
     if depth_weight and not supervised_steps:
@@ -420,6 +482,11 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
         ],
         "gaussians": len(tensors["means"]),
         "depth_supervised_steps": supervised_steps,
+        "surface_steps": surface_steps,
+        "surface_rays": surface_rays,
+        "surface_extra_passes": 2 * surface_steps,
+        "mean_surface_delta": delta_sum / surface_rays if surface_rays else None,
+        "final_depth_weight": w_depth,
         "free_space_steps": prefix_steps,
         "free_space_rays": prefix_rays,
         "mean_training_prefix_alpha": prefix_sum / prefix_rays if prefix_rays else None,

@@ -103,7 +103,13 @@ def main() -> None:
     parser.add_argument(
         "--resume", action="store_true", help="Reuse stages already completed for this run"
     )
-    parser.add_argument(
+    experiment = parser.add_mutually_exclusive_group()
+    experiment.add_argument(
+        "--surface-ab",
+        action="store_true",
+        help="0006 sustained disparity vs added surface opacity",
+    )
+    experiment.add_argument(
         "--free-space-ab",
         action="store_true",
         help="Use the old LiDAR B as A, add mobile free-space loss to B and audit both replays",
@@ -115,11 +121,23 @@ def main() -> None:
     data_root = DataRootManager()
     recipe = Recipe.from_yaml(_RECIPE)
     steps = {step.id: step for step in recipe.steps}
-    if args.free_space_ab:
+    if args.free_space_ab or args.surface_ab:
         steps["train_a"].params.update(steps["train_b"].params)
         steps["train_b"].params["free_space_weight"] = 0.04
         for suffix in ("a", "b"):
             steps[f"replay_{suffix}"].params["audit_free_space"] = True
+    if args.surface_ab:
+        for suffix in ("a", "b"):
+            steps[f"replay_{suffix}"].params["audit_surface"] = True
+            params = steps[f"train_{suffix}"].params
+            params.update(
+                free_space_weight=0.04,
+                depth_floor=0.005,
+                depth_stop_iter=params["iterations"],
+                expected_split=[257, 20],
+                surface_weight=0.02 if suffix == "b" else 0.0,
+                surface_min_alpha=0.5,
+            )
     try:
         existing_run = data_root.runs_dir / args.run_id
         if (existing_run / "manifest.json").exists():
@@ -167,7 +185,7 @@ def main() -> None:
                         iterations=20,
                         refine_stop_iter=15,
                         depth_start_iter=4,
-                        depth_stop_iter=15,
+                        depth_stop_iter=20 if args.surface_ab else 15,
                         resolution_scale=0.25,
                         lpips=False,
                     )

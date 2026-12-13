@@ -537,6 +537,7 @@ def render_episode(
     depth_bias_m: float,
     *,
     audit_frame=None,
+    surface_probe=None,
     ground_texture=None,
     ground_texture_stats: dict | None = None,
     ground_range_m: float = 10.0,
@@ -562,6 +563,12 @@ def render_episode(
         timestamps = source["timestamps"][:]
         if not len(timestamps):
             raise ValueError(f"No frames recorded in {episode}")
+        if surface_probe is not None:
+            from wf.integrations.gsplat.surface_audit import AUDIT_FRAMES, depth_groups
+
+            surface_dir = output / "surface_0011"
+            surface_dir.mkdir(exist_ok=True)
+            surface_log = stack.enter_context((surface_dir / "frames.jsonl").open("w"))
         target = stack.enter_context(h5py.File(output / "background_depth.h5", "w"))
         target.attrs["depth_mode"] = "camera_z_m"
         target.attrs["invalid_depth"] = "nan (alpha < 0.5 or invalid projected depth)"
@@ -673,6 +680,32 @@ def render_episode(
                         photo_weight=ground_photo_weight,
                         tls_returns=tls_returns,
                         tls_ground_max_gap_px=tls_ground_max_gap_px,
+                    )
+                if surface_probe is not None:
+                    keep = (reference >= 0.5) & (reference < 15)
+                    u, v = pixels[keep].T
+                    z = reference[keep]
+                    raw = depth[v, u], alpha[v, u]
+                    textured = tex_depth[v, u], tex_alpha[v, u]
+                    extra = None
+                    if index in AUDIT_FRAMES and len(z):
+                        extra = surface_probe(c2w, intr, width, height, u, v, z)
+                        np.savez_compressed(
+                            surface_dir / f"{camera}_{index:06d}.npz",
+                            pixels=pixels[keep],
+                            tls_z=z,
+                            ground=ground_hits[keep],
+                            expected_z=raw[0],
+                            alpha=raw[1],
+                            textured_z=textured[0],
+                            textured_alpha=textured[1],
+                            before=extra[0],
+                            after=extra[1],
+                            d50_upper_m=extra[2],
+                        )
+                    rows = depth_groups(z, ground_hits[keep], raw, textured, extra)
+                    surface_log.write(
+                        json.dumps(dict(frame=index, camera=camera, groups=rows)) + "\n"
                     )
                 if fg_depth is not None:
                     fg_rgb = np.asarray(reader.get_next_data())
@@ -798,8 +831,33 @@ def replay(scene: Path, rollout: Path, tls_scene: Path, output: Path, params: di
         return rgb, values[0, ..., 3].cpu().numpy(), alphas[0, ..., 0].cpu().numpy()
 
     @torch.no_grad()
+    def surface_probe(c2w, intr, width, height, u, v, z):
+        from wf.integrations.gsplat.surface_audit import sample_intervals
+
+        pose = torch.as_tensor(c2w, dtype=torch.float32, device="cuda")
+        matrix = torch.tensor(camera_matrix(intr), dtype=torch.float32, device="cuda")
+        x, y = (torch.as_tensor(arr, dtype=torch.long, device="cuda") for arr in (u, v))
+
+        def prefix(cut):
+            a = render(
+                splats,
+                pose,
+                matrix,
+                width,
+                height,
+                degree,
+                rasterize_mode=rasterize_mode,
+                far=cut,
+                alpha_only=True,
+            )[1]
+            return a[0, y, x, 0].cpu().numpy()
+
+        return sample_intervals(z, prefix)
+
+    @torch.no_grad()
     def audit_frame(output, index, c2w, intr, rgb, returns):
-        from wf.integrations.gsplat.free_space import AUDIT_FRAMES, audit_prefixes
+        from wf.integrations.gsplat.free_space import audit_prefixes
+        from wf.integrations.gsplat.surface_audit import AUDIT_FRAMES
 
         if index not in AUDIT_FRAMES:
             return None
@@ -837,6 +895,7 @@ def replay(scene: Path, rollout: Path, tls_scene: Path, output: Path, params: di
             tls_points,
             ground,
             float(params["depth_bias_m"]),
+            surface_probe=surface_probe if params.get("audit_surface") else None,
             audit_frame=audit_frame if params.get("audit_free_space") else None,
             ground_texture=ground_texture,
             ground_texture_stats=ground_texture_stats,

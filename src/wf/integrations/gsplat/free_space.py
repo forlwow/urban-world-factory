@@ -4,7 +4,6 @@ import torch
 import torch.nn.functional as F
 
 CUTS_M = (1.0, 2.0, 4.0, 8.0)
-AUDIT_FRAMES = (36, 124, 130, 136, 150, 175, 191, 200, 207, 236, 320, 352)
 
 
 def supported_rays(pixels, target, height, width, cut, max_depth):
@@ -68,3 +67,36 @@ def audit_prefixes(output, rgb, pixels, depth, clipped):
     imageio.imwrite(output / "clipped_preview.png", preview)
     write_json(output / "prefix_alpha.json", stats)
     return stats
+
+
+def surface_window(pixels, target, height, width, max_depth, sample):
+    """Pick one populated 25 cm bin without consuming the training RNG."""
+    u, v = pixels.T
+    valid = torch.isfinite(target) & (target > 0)
+    grid = target.new_full((1, 1, height, width), -torch.inf)
+
+    def nearby_max(z):
+        grid[0, 0, v, u] = torch.where(valid, z, -torch.inf)
+        return F.max_pool2d(grid, 5, 1, 2)[0, 0, v, u]
+
+    spread = nearby_max(target) + nearby_max(-target)
+    hits = torch.zeros_like(grid)
+    hits[0, 0, v, u] = valid.to(target.dtype)
+    count = F.avg_pool2d(hits, 5, 1, 2, divisor_override=1)[0, 0, v, u]
+    good = valid & (target >= 0.5) & (target <= max_depth) & (count >= 2)
+    good &= spread <= (0.06 + 0.02 * target).clamp_max(0.12)
+    bins = (target * 4).round()
+    eligible = bins[good]
+    if not len(eligible):
+        return None
+    counts = torch.bincount(eligible.long())
+    eligible = eligible[counts[eligible.long()] >= 4]
+    if not len(eligible):
+        return None
+    center = float(eligible[sample % len(eligible)]) / 4
+    return center - 0.25, center + 0.25, good & (bins == center * 4)
+
+
+def surface_loss(before, after, minimum):
+    """Both cumulative alphas must retain gradients, including the nearer occluder."""
+    return (minimum - (after - before)).relu().mean()
