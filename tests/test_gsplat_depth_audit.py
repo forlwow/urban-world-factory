@@ -1,0 +1,60 @@
+from collections import defaultdict
+from io import StringIO
+from types import SimpleNamespace
+
+import h5py
+import numpy as np
+import pytest
+
+from wf.integrations.gsplat.audit_depth import Errors, audit_camera, compare, preview
+from wf.integrations.gsplat.replay import _TLSReturns
+
+
+def test_signed_pairs_bounds_and_missing():
+    z = np.array([1, 2, 4, 6, 8, 9], dtype=np.float32)
+    tls = _TLSReturns(np.column_stack([np.arange(6), np.zeros(6, int)]), z, np.arange(6) % 2)
+    totals = {k: defaultdict(Errors) for k in "ab"}
+    row, errors = compare(
+        tls, {"a": (z - 1, np.ones(6)), "b": (z + 1, np.array([1, 0.5, 0.49, 1, 1, 1]))}, totals
+    )
+    assert row["b"]["missing"] == 1
+    assert totals["a"]["all_2_8"].report()["rays"] == 4
+    assert totals["a"]["paired_2_8"].report()["too_close_gt_50cm"] == 3
+    assert totals["b"]["paired_2_8"].report()["too_far_gt_50cm"] == 3
+    assert totals["b"]["6_to_8"].report()["rays"] == 2
+    assert totals["a"]["4_to_6"].report()["abs_p90_m"] is None
+    assert totals["a"]["ground_2_8"].report()["rays"] == 1
+    rgb = preview(tls, errors, (1, 6))
+    assert rgb[0, 1].tolist() == [0, 0, 255]
+    assert rgb[0, 7].tolist() == [255, 0, 0]
+    assert rgb[0, 8].tolist() == [255, 200, 0]
+
+
+def test_cached_depth_reprojection(tmp_path):
+    ground = SimpleNamespace(height_at=lambda xy: np.full(len(xy), 3.0))
+    with h5py.File(tmp_path / "test.h5", "w") as f:
+        f["timestamps"] = [0.0]
+        f["cameras/cam_front_c2w"] = np.eye(4)[None]
+        saved = {}
+        for k, d in zip("ab", [2.0, 4.0], strict=True):
+            g = saved[k] = f.create_group(k)
+            g.attrs["depth_mode"] = "camera_z_m"
+            g["timestamps"] = [0.0]
+            g["cam_front/depth_m"] = np.full((1, 2, 2), d, dtype=np.float32)
+            g["cam_front/alpha"] = np.ones((1, 2, 2))
+        args = (
+            "cam_front",
+            f,
+            saved,
+            dict(width=2, height=2, fx=1, fy=1, cx=0, cy=0),
+            np.array([[0.0, 0.0, 3.0]], dtype=np.float32),
+            ground,
+            tmp_path,
+            StringIO(),
+        )
+        data = audit_camera(*args)
+        assert data["a"]["ground_2_8"]["bias_m"] == -1
+        assert data["b"]["ground_2_8"]["bias_m"] == 1
+        saved["b"]["timestamps"][0] = 0.2
+        with pytest.raises(ValueError, match="timestamps"):
+            audit_camera(*args)
