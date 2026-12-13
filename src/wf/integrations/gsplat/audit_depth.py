@@ -117,7 +117,11 @@ def preview(tls, errors, shape):
 def audit_camera(camera, source, saved, k, points, ground, output, log):
     stamps = source["timestamps"][:]
     poses = source[f"cameras/{camera}_c2w"]
-    shape = (k["height"], k["width"])
+    # S10 stores pixel dimensions as floats alongside the optical intrinsics.
+    dims = (k["height"], k["width"])
+    if not all(float(v).is_integer() and float(v) > 0 for v in dims):
+        raise ValueError(f"Invalid pixel dimensions for {camera}: {dims}")
+    shape = (int(dims[0]), int(dims[1]))
     intr = [k[name] for name in ("fx", "fy", "cx", "cy")]
     if not len(stamps) or poses.shape != (len(stamps), 4, 4):
         raise ValueError(f"Invalid poses or timestamps for {camera}")

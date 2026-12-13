@@ -3,6 +3,7 @@ from io import StringIO
 from types import SimpleNamespace
 
 import h5py
+import imageio.v2 as imageio
 import numpy as np
 import pytest
 
@@ -30,7 +31,8 @@ def test_signed_pairs_bounds_and_missing():
     assert rgb[0, 8].tolist() == [255, 200, 0]
 
 
-def test_cached_depth_reprojection(tmp_path):
+def test_cached_depth_reprojection(tmp_path, monkeypatch):
+    monkeypatch.setattr("wf.integrations.gsplat.audit_depth.PREVIEWS", {0})
     ground = SimpleNamespace(height_at=lambda xy: np.full(len(xy), 3.0))
     with h5py.File(tmp_path / "test.h5", "w") as f:
         f["timestamps"] = [0.0]
@@ -40,21 +42,27 @@ def test_cached_depth_reprojection(tmp_path):
             g = saved[k] = f.create_group(k)
             g.attrs["depth_mode"] = "camera_z_m"
             g["timestamps"] = [0.0]
-            g["cam_front/depth_m"] = np.full((1, 2, 2), d, dtype=np.float32)
-            g["cam_front/alpha"] = np.ones((1, 2, 2))
+            g["cam_front/depth_m"] = np.full((1, 2, 3), d, dtype=np.float32)
+            g["cam_front/alpha"] = np.ones((1, 2, 3))
         args = (
             "cam_front",
             f,
             saved,
-            dict(width=2, height=2, fx=1, fy=1, cx=0, cy=0),
+            dict(width=3.0, height=2.0, fx=1, fy=1, cx=0, cy=0),
             np.array([[0.0, 0.0, 3.0]], dtype=np.float32),
             ground,
             tmp_path,
             StringIO(),
         )
         data = audit_camera(*args)
+        png = imageio.imread(tmp_path / "cam_front_000000.png")
+        assert png.shape == (2, 6, 3)
+        assert png[0, 0].tolist() == [0, 0, 255]
+        assert png[0, 3].tolist() == [255, 0, 0]
         assert data["a"]["ground_2_8"]["bias_m"] == -1
         assert data["b"]["ground_2_8"]["bias_m"] == 1
+        with pytest.raises(ValueError, match="pixel dimensions"):
+            audit_camera(*args[:3], dict(args[3], width=3.5), *args[4:])
         saved["b"]["timestamps"][0] = 0.2
         with pytest.raises(ValueError, match="timestamps"):
             audit_camera(*args)
