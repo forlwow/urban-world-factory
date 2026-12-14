@@ -1,7 +1,7 @@
-# 物理仿真与机器人动力学方向（Physics & Locomotion Track）
+# 物理仿真与机器人动力学方向（Physics Track）
 
 > **追踪 Issue**：[#4](https://github.com/forlwow/urban-world-factory/issues/4)  
-> **特性分支**：`fix/s10-mujoco-physics-stability`（基于 `main` 独立演进）  
+> **基线**：物理稳定性修复已通过 [PR #5](https://github.com/forlwow/urban-world-factory/pull/5) 合入主线。
 > **设计原则**：通过 `SceneAsset`（碰撞地形）与 `RolloutEpisode`（位姿/关节/接触/前景深度）两大契约与视觉渲染线解耦；无论上游场景视觉采用 2DGS 还是后续切换为 **3DGS + LiDAR**，本方向产出的物理引擎修复、通用点云碰撞地形和动力学回归均 100% 复用。
 
 ---
@@ -38,7 +38,7 @@
 - **Phase 3（真机 SysID 与中期升级 — 待进行）**：
   - 采集真机 2 分钟标定包完成质量/摩擦/延迟对齐；
   - 在 4090 上收口 `Isaac Sim 5.1.0 + Isaac Lab 2.3.2` 后端并补齐前景导出；
-  - 在 `DeepRoboticsLab/rl_training` 上按需重训高抬腿对称旋转与 12–20 cm 楼梯策略权重。
+  - 用官方基线独立维护物理回归。收到[运动训练线](../locomotion/README.md)的冻结策略后，另测双向转弯侧滑、连续上楼与下楼，分别记录结果。
 
 ## 快速复现验证
 
