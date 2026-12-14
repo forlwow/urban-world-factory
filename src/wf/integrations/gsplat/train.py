@@ -22,6 +22,7 @@ from wf.integrations.gsplat.free_space import (
     surface_loss,
     surface_window,
 )
+from wf.integrations.gsplat.mobile_ground import GroundPrior, ground_seeds
 from wf.native.oxford_spires_lidar import load_json
 
 _SH0 = 0.28209479177387814
@@ -134,10 +135,17 @@ def _load_frame(entry, capture, image_root, scale):
     return cv2.cvtColor(image, cv2.COLOR_BGR2RGB), c2w, camera, pixels, depth
 
 
-def _initialize(capture: Path, sh_degree: int, seed: int):
+def _initialize(capture: Path, sh_degree: int, seed: int, cameras=None, height=1.8):
     with np.load(capture / "seeds.npz") as values:
         xyz = values["xyz"]
         rgb = values["rgb"].astype(np.float32) / 255
+    prior, count = None, 0
+    if cameras is not None:
+        xyz, rgb, q, cells, planes = ground_seeds(xyz, rgb, cameras, height)
+        count = len(planes)
+        if count < 100 or len(xyz) < 4:
+            raise ValueError("Insufficient ground support for 0007")
+        prior = GroundPrior(cells, planes, "cuda")
     distances, _ = cKDTree(xyz).query(xyz, k=4)
     scales = np.clip(np.sqrt((distances[:, 1:] ** 2).mean(axis=1)), 0.01, 0.35)
     n = len(xyz)
@@ -152,8 +160,13 @@ def _initialize(capture: Path, sh_degree: int, seed: int):
         "sh0": torch.tensor((rgb - 0.5) / _SH0, device="cuda")[:, None],
         "shN": torch.zeros((n, (sh_degree + 1) ** 2 - 1, 3), device="cuda"),
     }
-    return torch.nn.ParameterDict(
-        {key: torch.nn.Parameter(value) for key, value in tensors.items()}
+    if count:
+        tensors["quats"][:count] = torch.as_tensor(q, device="cuda")
+        tensors["scales"][:count] = torch.tensor([0.065, 0.065, 0.01], device="cuda").log()
+    return (
+        torch.nn.ParameterDict({key: torch.nn.Parameter(value) for key, value in tensors.items()}),
+        prior,
+        count,
     )
 
 
@@ -298,15 +311,26 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
         perceptual = lpips.LPIPS(net="alex")
 
     if params.get("expected_split") and [len(train_ids), len(test_ids)] != params["expected_split"]:
-        raise ValueError("Unexpected 0006 train/holdout split")
+        raise ValueError("Unexpected train/holdout split")
     if free_weight or surface_weight:
         _check_prefix_gradient(bool(surface_weight))
     rng = np.random.default_rng(seed)
     torch.cuda.reset_peak_memory_stats()
-    splats = _initialize(capture, degree, seed)
+    camera_centers = np.array([entries[i]["c2w"] for i in train_ids])[:, :3, 3]
+    weight = float(params.get("ground_weight", 0))
+    if not math.isfinite(weight) or weight < 0 or (weight and not params.get("mobile_ground")):
+        raise ValueError("Invalid ground weight or missing mobile ground initialization")
+    splats, prior, ground_count = _initialize(
+        capture,
+        degree,
+        seed,
+        camera_centers if params.get("mobile_ground") else None,
+        params.get("ground_height_m", 1.8),
+    )
+    ground_steps = ground_matches = 0
+    ground_total = torch.zeros((), device="cuda")
     if len(splats["means"]) > max_points:
         raise ValueError("MCMC cap is below the input seed count")
-    camera_centers = np.array([entries[i]["c2w"] for i in train_ids])[:, :3, 3]
     scene_radius = max(
         1.0, float(np.linalg.norm(camera_centers - camera_centers.mean(0), axis=1).max())
     )
@@ -423,6 +447,14 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
                     surface_steps += 1
                     surface_rays += len(u)
                     delta_sum += float((after - before).detach().sum())
+        if weight:
+            regularizer, matched = prior.loss(splats, step)
+            loss = loss + weight * regularizer
+            ground_total += regularizer.detach()
+            ground_steps += int(matched > 0)
+            ground_matches += matched
+            if step == iterations - 1 and not ground_matches:
+                raise RuntimeError("No live ground matches")
         loss.backward()
         for optimizer in optimizers.values():
             optimizer.step()
@@ -480,6 +512,10 @@ def train(capture: Path, visual: Path, params: dict) -> dict:
             {"name": entries[index]["name"], "camera": entries[index]["camera"], **row}
             for index, row in zip(test_ids, rows, strict=True)
         ],
+        "ground_seed_count": ground_count,
+        "ground_steps": ground_steps,
+        "ground_matches": ground_matches,
+        "ground_loss_mean": float(ground_total) / ground_steps if ground_steps else None,
         "gaussians": len(tensors["means"]),
         "depth_supervised_steps": supervised_steps,
         "surface_steps": surface_steps,

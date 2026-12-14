@@ -114,7 +114,14 @@ def main() -> None:
         action="store_true",
         help="Use the old LiDAR B as A, add mobile free-space loss to B and audit both replays",
     )
+    experiment.add_argument(
+        "--ground-ab",
+        action="store_true",
+        help="0007 mobile plane seeds vs the same seeds with geometric regularization",
+    )
     args = parser.parse_args()
+    if args.ground_ab:
+        args.surface_ab = True
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.run_id) or args.gpu < 0:
         parser.error("Supply a plain run folder name and a nonnegative GPU index")
 
@@ -137,6 +144,14 @@ def main() -> None:
                 expected_split=[257, 20],
                 surface_weight=0.02 if suffix == "b" else 0.0,
                 surface_min_alpha=0.5,
+            )
+    if args.ground_ab:
+        for suffix in ("a", "b"):
+            steps[f"train_{suffix}"].params.update(
+                surface_weight=0.02,
+                mobile_ground=True,
+                ground_height_m=1.8,
+                ground_weight=0.002 if suffix == "b" else 0.0,
             )
     try:
         existing_run = data_root.runs_dir / args.run_id
