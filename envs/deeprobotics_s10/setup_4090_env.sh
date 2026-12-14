@@ -28,7 +28,7 @@ RUN_IN_ENV="conda run --no-capture-output -n ${ENV_NAME}"
 echo "=== [3/6] Installing PyTorch (CUDA 12.8/12.4) + Isaac Sim 5.1.0 + ONNX Runtime ==="
 ${RUN_IN_ENV} python -m pip install --upgrade pip
 ${RUN_IN_ENV} python -m pip install "isaacsim[all,extscache]==5.1.0" --extra-index-url https://pypi.nvidia.com
-${RUN_IN_ENV} python -m pip install onnxruntime imageio imageio-ffmpeg matplotlib pillow
+${RUN_IN_ENV} python -m pip install onnx onnxruntime imageio imageio-ffmpeg matplotlib pillow
 
 echo "=== [4/6] Installing Isaac Lab v2.3.2 ==="
 if [[ ! -d "${ISAACLAB_DIR}" ]]; then
@@ -39,8 +39,9 @@ ${RUN_IN_ENV} python -m pip install "rsl-rl-lib==5.0.1"
 
 echo "=== [5/6] Pulling pinned DeepRoboticsLab repos & installing packages ==="
 python3 "${REPO_ROOT}/scripts/setup_third_party.py" deep_robotics_model rl_training sdk_deploy
+git -C "${REPO_ROOT}/third_party/repos/rl_training" submodule update --init --recursive
 ${RUN_IN_ENV} python -m pip install -e "${REPO_ROOT}/third_party/repos/rl_training/source/rl_training"
-${RUN_IN_ENV} python -m pip install --no-deps -e "${REPO_ROOT}"
+${RUN_IN_ENV} python -m pip install -e "${REPO_ROOT}"
 
 echo "=== [6/6] Fixing Conda C++ runtime (CXXABI_1.3.15) & verifying S10 task ==="
 conda install -y -n "${ENV_NAME}" -c conda-forge "libstdcxx-ng>=15" || true

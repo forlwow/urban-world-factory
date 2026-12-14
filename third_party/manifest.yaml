@@ -14,7 +14,7 @@ repositories:
 
   rl_training:
     url: https://github.com/DeepRoboticsLab/rl_training.git
-    ref: main
+    ref: 704ebfaa9312873f726906ec8b1cd960879a5a6d
     recursive: true
     tier: 1_ext_only
     integration: deeprobotics_s10

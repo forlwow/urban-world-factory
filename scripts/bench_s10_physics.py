@@ -114,6 +114,7 @@ def run_scenario(
     terrain_friction: float | None,
     heading_hold_kp: float = 0.0,
     settle_s: float = 0.4,
+    observer: Any = None,
 ) -> dict[str, Any]:
     """Execute one deterministic MuJoCo rollout scenario and compute stability diagnostics."""
     import mujoco
@@ -199,6 +200,8 @@ def run_scenario(
                 w_prev = w_cur.copy()
                 max_wheel_vel = max(max_wheel_vel, float(np.max(np.abs(dq_cur[wheel_idx]))))
             mujoco.mj_step(model, data)
+            if collect and observer is not None:
+                observer(model, data, cmd_vec)
         return act_pol, w_prev
 
     last_act = np.zeros(16, dtype=np.float32)
