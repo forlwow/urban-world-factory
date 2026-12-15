@@ -35,6 +35,7 @@ torchaudio==2.7.0+cu128
 triton==3.3.0
 tensordict==0.8.3
 psutil==5.9.8
+ipython==8.37.0
 typing-extensions==4.12.2
 setuptools==80.9.0
 wheel==0.45.1
@@ -52,7 +53,7 @@ ${RUN_IN_ENV} python -c 'import platform,sys
 if platform.machine() != "x86_64" or sys.version_info[:2] != (3,11):
     raise SystemExit("Expected Linux x86_64 / Python 3.11 for this S10 environment")'
 # Resolve all three together. Do not uninstall a working stack before fetching wheels.
-${RUN_IN_ENV} python -m pip install numpy psutil typing-extensions setuptools wheel
+${RUN_IN_ENV} python -m pip install numpy psutil ipython typing-extensions setuptools wheel
 ${RUN_IN_ENV} python -m pip install --index-url https://download.pytorch.org/whl/cu128 \
     torch torchvision torchaudio
 # flatdict imports pkg_resources in setup.py. Only this build uses the local setuptools.
