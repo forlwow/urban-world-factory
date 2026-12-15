@@ -57,10 +57,10 @@ ${RUN_IN_ENV} python -c 'import platform,sys
 if platform.machine() != "x86_64" or sys.version_info[:2] != (3,11):
     raise SystemExit("Expected Linux x86_64 / Python 3.11 for this S10 environment")'
 # Resolve all three together. Do not uninstall a working stack before fetching wheels.
-${RUN_IN_ENV} python -m pip install numpy psutil ipython typing-extensions setuptools wheel packaging pytest
+${RUN_IN_ENV} python -m pip install numpy psutil ipython typing-extensions setuptools wheel packaging pytest toml
 ${RUN_IN_ENV} python -m pip install --index-url https://download.pytorch.org/whl/cu128 \
     torch torchvision torchaudio
-# flatdict imports pkg_resources in setup.py. Only this build uses the local setuptools.
+# flatdict imports pkg_resources in setup.py. Use the local setuptools for this build.
 ${RUN_IN_ENV} python -m pip install --no-build-isolation 'flatdict==4.0.1'
 check_torch() {
   ${RUN_IN_ENV} python -c 'import torch, torchvision, torchaudio
@@ -129,9 +129,15 @@ if [[ ! -e "$compat" ]]; then
 fi
 grep -Fq '"starlette==0.45.3"' "$compat/source/isaaclab/setup.py"
 echo "Using Isaac Lab training copy: $compat"
-# Isaac Lab's rsl_rl extra requests 3.1.2. The pinned S10 trainer needs 5.0.1.
-(cd "$compat" && ${RUN_IN_ENV} bash ./isaaclab.sh --install none)
-# Isaac Lab installs extensions in a loop that may continue after a failed build.
+# Install the six local Lab packages in one transaction using the build tools
+# above. Avoid six fresh build environments and skip the IDE setup. Keep
+# dependency resolution enabled. RSL-RL is installed separately for S10.
+lab_args=()
+for module in isaaclab isaaclab_assets isaaclab_tasks isaaclab_rl isaaclab_mimic isaaclab_contrib; do
+  test -f "$compat/source/$module/setup.py" || { echo "Missing Isaac Lab module: $module"; exit 1; }
+  lab_args+=(-e "$compat/source/$module")
+done
+${RUN_IN_ENV} python -m pip install --no-build-isolation "${lab_args[@]}"
 ${RUN_IN_ENV} python -c 'from importlib.metadata import version
 for pkg in ("packaging", "pytest", "fastapi", "starlette", "flatdict", "isaaclab", "isaaclab_tasks", "isaaclab_rl"):
     print(pkg, version(pkg))'
@@ -149,8 +155,8 @@ done
 ${RUN_IN_ENV} python -m pip install pyyaml
 ${RUN_IN_ENV} python "${REPO_ROOT}/scripts/setup_third_party.py" deep_robotics_model rl_training sdk_deploy
 git -C "${REPO_ROOT}/third_party/repos/rl_training" submodule update --init --recursive
-${RUN_IN_ENV} python -m pip install -e "${REPO_ROOT}/third_party/repos/rl_training/source/rl_training"
-${RUN_IN_ENV} python -m pip install -e "${REPO_ROOT}"
+${RUN_IN_ENV} python -m pip install --no-build-isolation -e "${REPO_ROOT}/third_party/repos/rl_training/source/rl_training"
+${RUN_IN_ENV} python -m pip install --no-build-isolation -e "${REPO_ROOT}"
 
 echo "=== [6/6] Fixing Conda C++ runtime (CXXABI_1.3.15) & verifying S10 task ==="
 conda install -y -n "${ENV_NAME}" -c conda-forge "libstdcxx-ng>=15" || true
