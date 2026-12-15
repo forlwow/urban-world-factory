@@ -39,6 +39,10 @@ ipython==8.37.0
 typing-extensions==4.12.2
 setuptools==80.9.0
 wheel==0.45.1
+packaging==23.0
+pytest==8.3.5
+fastapi==0.115.7
+starlette==0.45.3
 numpy==1.26.0
 ml-dtypes==0.5.1
 onnx==1.19.1
@@ -53,7 +57,7 @@ ${RUN_IN_ENV} python -c 'import platform,sys
 if platform.machine() != "x86_64" or sys.version_info[:2] != (3,11):
     raise SystemExit("Expected Linux x86_64 / Python 3.11 for this S10 environment")'
 # Resolve all three together. Do not uninstall a working stack before fetching wheels.
-${RUN_IN_ENV} python -m pip install numpy psutil ipython typing-extensions setuptools wheel
+${RUN_IN_ENV} python -m pip install numpy psutil ipython typing-extensions setuptools wheel packaging pytest
 ${RUN_IN_ENV} python -m pip install --index-url https://download.pytorch.org/whl/cu128 \
     torch torchvision torchaudio
 # flatdict imports pkg_resources in setup.py. Only this build uses the local setuptools.
@@ -105,11 +109,31 @@ if [[ -e "$ISAACLAB_DIR/.git" ]]; then
 elif ! grep -Fxq "$tag" "$ISAACLAB_DIR/.wf-release"; then
   echo "Unknown Isaac Lab version. Use a fresh directory or a $tag checkout."; exit 1
 fi
+# Sim 5.1 kernel pins FastAPI 0.115.7 (<0.46 Starlette), but Lab v2.3.2
+# pins Starlette 0.49.1. Keep the upstream checkout intact. The editable
+# install must reference a persistent copy, not the temporary staging area.
+prefix=$(${RUN_IN_ENV} python -c 'import sys; print(sys.prefix)')
+[[ "$prefix" == /* && -d "$prefix" ]] || { echo "Invalid Conda prefix: $prefix"; exit 1; }
+compat="$prefix/share/wf-isaaclab-2.3.2-sim51-v1"
+if [[ ! -e "$compat" ]]; then
+  mkdir -p "$prefix/share" "$tmp/compat"
+  if [[ -e "$ISAACLAB_DIR/.git" ]]; then
+    git -C "$ISAACLAB_DIR" archive "$tag" | tar -x -C "$tmp/compat"
+  else
+    cp -a "$ISAACLAB_DIR/." "$tmp/compat/"
+  fi
+  spec="$tmp/compat/source/isaaclab/setup.py"
+  grep -Fq '"starlette==0.49.1"' "$spec" || { echo "Unexpected Isaac Lab dependency declaration"; exit 1; }
+  sed -i 's/"starlette==0\.49\.1"/"starlette==0.45.3"/' "$spec"
+  mv -T "$tmp/compat" "$compat"
+fi
+grep -Fq '"starlette==0.45.3"' "$compat/source/isaaclab/setup.py"
+echo "Using Isaac Lab training copy: $compat"
 # Isaac Lab's rsl_rl extra requests 3.1.2. The pinned S10 trainer needs 5.0.1.
-(cd "$ISAACLAB_DIR" && ${RUN_IN_ENV} bash ./isaaclab.sh --install none)
+(cd "$compat" && ${RUN_IN_ENV} bash ./isaaclab.sh --install none)
 # Isaac Lab installs extensions in a loop that may continue after a failed build.
 ${RUN_IN_ENV} python -c 'from importlib.metadata import version
-for pkg in ("flatdict", "isaaclab", "isaaclab_tasks", "isaaclab_rl"):
+for pkg in ("packaging", "pytest", "fastapi", "starlette", "flatdict", "isaaclab", "isaaclab_tasks", "isaaclab_rl"):
     print(pkg, version(pkg))'
 ${RUN_IN_ENV} python -m pip install tensordict rsl-rl-lib onnxscript
 check_torch
