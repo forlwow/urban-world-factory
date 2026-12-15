@@ -25,20 +25,65 @@ fi
 
 RUN_IN_ENV="conda run --no-capture-output -n ${ENV_NAME}"
 
-echo "=== [3/6] Installing PyTorch (CUDA 12.8/12.4) + Isaac Sim 5.1.0 + ONNX Runtime ==="
-${RUN_IN_ENV} python -m pip install --upgrade pip
-${RUN_IN_ENV} python -m pip install "isaacsim[all,extscache]==5.1.0" --extra-index-url https://pypi.nvidia.com
-${RUN_IN_ENV} python -m pip install onnx onnxruntime imageio imageio-ffmpeg matplotlib pillow
+# Pin the simulator ABI throughout this process, including Isaac Lab's pip calls.
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+cat > "$tmp/constraints.txt" <<'PINS'
+numpy==1.26.0
+ml-dtypes==0.5.1
+onnx==1.19.1
+onnxruntime==1.22.1
+onnxscript==0.5.4
+rsl-rl-lib==5.0.1
+PINS
+export PIP_CONSTRAINT="${PIP_CONSTRAINT:+$PIP_CONSTRAINT }$tmp/constraints.txt"
+
+echo "=== [3/6] Checking Isaac Sim and repairing the ONNX stack ==="
+if ! ${RUN_IN_ENV} python -c 'from importlib.metadata import version; assert all(version(p) in ("5.1.0", "5.1.0.0") for p in ("isaacsim","isaacsim-kernel"))'; then
+  ${RUN_IN_ENV} python -m pip install "isaacsim[all,extscache]==5.1.0" --extra-index-url https://pypi.nvidia.com
+fi
+${RUN_IN_ENV} python -m pip install numpy ml-dtypes onnx onnxruntime imageio imageio-ffmpeg matplotlib pillow
 
 echo "=== [4/6] Installing Isaac Lab v2.3.2 ==="
-if [[ ! -d "${ISAACLAB_DIR}" ]]; then
-  git clone --branch v2.3.2 --depth 1 https://github.com/isaac-sim/IsaacLab.git "${ISAACLAB_DIR}"
+tag=v2.3.2
+if [[ ! -f "$ISAACLAB_DIR/isaaclab.sh" ]]; then
+  if [[ -e "$ISAACLAB_DIR" ]]; then
+    # Only remove an empty directory. Preserve incomplete downloads or local changes.
+    rmdir -- "$ISAACLAB_DIR" || { echo "Incomplete directory preserved. Pass a fresh IsaacLab path as argument 2."; exit 1; }
+  fi
+  mkdir -p "$(dirname "$ISAACLAB_DIR")"
+  for attempt in 1 2 3; do
+    if git -c http.version=HTTP/1.1 clone --branch "$tag" --depth 1 --single-branch \
+      https://github.com/isaac-sim/IsaacLab.git "$tmp/lab-$attempt"; then
+      mv -T "$tmp/lab-$attempt" "$ISAACLAB_DIR"
+      break
+    fi
+    sleep "$attempt"
+  done
+  if [[ ! -f "$ISAACLAB_DIR/isaaclab.sh" ]]; then
+    echo "Git clone failed. Trying the official tag archive."
+    curl --fail --location --proto '=https' --retry 3 --retry-all-errors \
+      "https://codeload.github.com/isaac-sim/IsaacLab/tar.gz/refs/tags/$tag" -o "$tmp/lab.tgz"
+    tar -xzf "$tmp/lab.tgz" -C "$tmp"
+    test -f "$tmp/IsaacLab-2.3.2/isaaclab.sh"
+    echo "$tag" > "$tmp/IsaacLab-2.3.2/.wf-release"
+    mv -T "$tmp/IsaacLab-2.3.2" "$ISAACLAB_DIR"
+  fi
 fi
-(cd "${ISAACLAB_DIR}" && ${RUN_IN_ENV} ./isaaclab.sh --install rsl_rl)
-${RUN_IN_ENV} python -m pip install "rsl-rl-lib==5.0.1"
+if [[ -e "$ISAACLAB_DIR/.git" ]]; then
+  git -C "$ISAACLAB_DIR" describe --tags --exact-match HEAD | grep -Fxq "$tag" || {
+    echo "Expected Isaac Lab $tag. Use a separate path for this version."; exit 1;
+  }
+elif ! grep -Fxq "$tag" "$ISAACLAB_DIR/.wf-release"; then
+  echo "Unknown Isaac Lab version. Use a fresh directory or a $tag checkout."; exit 1
+fi
+# Isaac Lab's rsl_rl extra requests 3.1.2. The pinned S10 trainer needs 5.0.1.
+(cd "$ISAACLAB_DIR" && ${RUN_IN_ENV} bash ./isaaclab.sh --install none)
+${RUN_IN_ENV} python -m pip install rsl-rl-lib onnxscript
 
 echo "=== [5/6] Pulling pinned DeepRoboticsLab repos & installing packages ==="
-python3 "${REPO_ROOT}/scripts/setup_third_party.py" deep_robotics_model rl_training sdk_deploy
+${RUN_IN_ENV} python -m pip install pyyaml
+${RUN_IN_ENV} python "${REPO_ROOT}/scripts/setup_third_party.py" deep_robotics_model rl_training sdk_deploy
 git -C "${REPO_ROOT}/third_party/repos/rl_training" submodule update --init --recursive
 ${RUN_IN_ENV} python -m pip install -e "${REPO_ROOT}/third_party/repos/rl_training/source/rl_training"
 ${RUN_IN_ENV} python -m pip install -e "${REPO_ROOT}"
@@ -48,6 +93,11 @@ conda install -y -n "${ENV_NAME}" -c conda-forge "libstdcxx-ng>=15" || true
 CONDA_PREFIX="$(conda info --base)/envs/${ENV_NAME}" \
   ${RUN_IN_ENV} python "${REPO_ROOT}/third_party/repos/rl_training/scripts/tools/setup_conda_runtime.py" || true
 
+${RUN_IN_ENV} python -c 'import numpy, numba, onnx, onnxruntime, torch
+from importlib.metadata import version
+assert numpy.__version__ == "1.26.0" and version("rsl-rl-lib") == "5.0.1"
+print("NumPy", numpy.__version__, "ONNX", onnx.__version__, "ORT", onnxruntime.__version__, "CUDA", torch.cuda.is_available())'
+${RUN_IN_ENV} python -m pip check
 cat <<EOF
 
 ========================================================================
