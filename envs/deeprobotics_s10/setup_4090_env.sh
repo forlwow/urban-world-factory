@@ -14,11 +14,11 @@ ENV_NAME="${1:-isaac_s10}"
 ISAACLAB_DIR="${2:-${HOME}/IsaacLab}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-# S10_START_STEP=5 resumes a verified environment. S10_TRAIN_ONLY=1 skips
+# S10_START_STEP=5 resumes before sources, 6 repairs final logging dependencies. S10_TRAIN_ONLY=1 skips
 # the independent MuJoCo model and SDK. S10_REPOS_CACHE may point to an
 # existing third_party/repos directory. Never update an existing checkout.
 start=${S10_START_STEP:-1}
-[[ "$start" == 1 || "$start" == 5 ]] || { echo "Expected S10_START_STEP=1 or 5"; exit 2; }
+[[ "$start" == 1 || "$start" == 5 || "$start" == 6 ]] || { echo "Expected S10_START_STEP=1, 5 or 6"; exit 2; }
 if [[ $start == 1 ]]; then
   echo "=== [1/6] Checking GPU & Conda ==="
   nvidia-smi --query-gpu=index,name,memory.total,memory.free --format=csv
@@ -42,6 +42,10 @@ torchaudio==2.7.0+cu128
 triton==3.3.0
 tensordict==0.8.3
 psutil==5.9.8
+click==8.1.7
+wrapt==1.16.0
+wandb==0.21.1
+swanlab==0.5.9
 ipython==8.37.0
 typing-extensions==4.12.2
 setuptools==80.9.0
@@ -67,6 +71,19 @@ for name, want in {"torch":"2.7.0+cu128","torchvision":"0.22.0+cu128","torchaudi
         raise SystemExit(f"{name}: expected {want}, found {version(name)}")
 print("Torch",torch.__version__,"CUDA runtime",torch.version.cuda)'
 }
+
+# cusrl[all] pulls both loggers. Resolve them together with the Sim kernel pins.
+if [[ $start == 6 ]]; then
+  echo "=== [6/6] Repairing S10 logging dependencies only ==="
+  check_torch
+  ${RUN_IN_ENV} python -c 'from importlib.metadata import version
+for pkg in ("isaaclab", "rl_training", "urban-world-factory"):
+    print(pkg, version(pkg))'
+  ${RUN_IN_ENV} python -m pip install click wrapt wandb swanlab
+  ${RUN_IN_ENV} python -m pip check
+  echo "Reactivate $ENV_NAME before running the training smoke test."
+  exit 0
+fi
 
 if [[ $start == 5 ]]; then
   echo "Checking existing environment before resuming at step 5"
