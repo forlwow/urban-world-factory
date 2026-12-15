@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reproducible single-RTX-4090 environment setup for `envs/deeprobotics_s10`
-# Strictly pins versions verified against DeepRoboticsLab/rl_training:
+# Version targets for the x86_64 S10 trainer:
 #   - Python 3.11
 #   - Isaac Sim 5.1.0
 #   - Isaac Lab 2.3.2
@@ -29,6 +29,15 @@ RUN_IN_ENV="conda run --no-capture-output -n ${ENV_NAME}"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 cat > "$tmp/constraints.txt" <<'PINS'
+torch==2.7.0+cu128
+torchvision==0.22.0+cu128
+torchaudio==2.7.0+cu128
+triton==3.3.0
+tensordict==0.8.3
+psutil==5.9.8
+typing-extensions==4.12.2
+setuptools==80.9.0
+wheel==0.45.1
 numpy==1.26.0
 ml-dtypes==0.5.1
 onnx==1.19.1
@@ -38,7 +47,25 @@ rsl-rl-lib==5.0.1
 PINS
 export PIP_CONSTRAINT="${PIP_CONSTRAINT:+$PIP_CONSTRAINT }$tmp/constraints.txt"
 
-echo "=== [3/6] Checking Isaac Sim and repairing the ONNX stack ==="
+echo "=== [3/6] Restore Isaac Sim 5.1 and the CUDA 12.8 stack ==="
+${RUN_IN_ENV} python -c 'import platform,sys
+if platform.machine() != "x86_64" or sys.version_info[:2] != (3,11):
+    raise SystemExit("Expected Linux x86_64 / Python 3.11 for this S10 environment")'
+# Resolve all three together. Do not uninstall a working stack before fetching wheels.
+${RUN_IN_ENV} python -m pip install numpy psutil typing-extensions setuptools wheel
+${RUN_IN_ENV} python -m pip install --index-url https://download.pytorch.org/whl/cu128 \
+    torch torchvision torchaudio
+# flatdict imports pkg_resources in setup.py. Only this build uses the local setuptools.
+${RUN_IN_ENV} python -m pip install --no-build-isolation 'flatdict==4.0.1'
+check_torch() {
+  ${RUN_IN_ENV} python -c 'import torch, torchvision, torchaudio
+from importlib.metadata import version
+for name, want in {"torch":"2.7.0+cu128","torchvision":"0.22.0+cu128","torchaudio":"2.7.0+cu128","triton":"3.3.0","psutil":"5.9.8","typing-extensions":"4.12.2","numpy":"1.26.0"}.items():
+    if version(name) != want:
+        raise SystemExit(f"{name}: expected {want}, found {version(name)}")
+print("Torch",torch.__version__,"CUDA runtime",torch.version.cuda)'
+}
+check_torch
 if ! ${RUN_IN_ENV} python -c 'from importlib.metadata import version; assert all(version(p) in ("5.1.0", "5.1.0.0") for p in ("isaacsim","isaacsim-kernel"))'; then
   ${RUN_IN_ENV} python -m pip install "isaacsim[all,extscache]==5.1.0" --extra-index-url https://pypi.nvidia.com
 fi
@@ -79,9 +106,21 @@ elif ! grep -Fxq "$tag" "$ISAACLAB_DIR/.wf-release"; then
 fi
 # Isaac Lab's rsl_rl extra requests 3.1.2. The pinned S10 trainer needs 5.0.1.
 (cd "$ISAACLAB_DIR" && ${RUN_IN_ENV} bash ./isaaclab.sh --install none)
-${RUN_IN_ENV} python -m pip install rsl-rl-lib onnxscript
+# Isaac Lab installs extensions in a loop that may continue after a failed build.
+${RUN_IN_ENV} python -c 'from importlib.metadata import version
+for pkg in ("flatdict", "isaaclab", "isaaclab_tasks", "isaaclab_rl"):
+    print(pkg, version(pkg))'
+${RUN_IN_ENV} python -m pip install tensordict rsl-rl-lib onnxscript
+check_torch
+${RUN_IN_ENV} python -m pip check
 
 echo "=== [5/6] Pulling pinned DeepRoboticsLab repos & installing packages ==="
+for dep in deep_robotics_model rl_training sdk_deploy; do
+  dir="$REPO_ROOT/third_party/repos/$dep"
+  if [[ -d "$dir" && ! -e "$dir/.git" ]]; then
+    rmdir -- "$dir" || { echo "Preserving incomplete checkout at $dir. Inspect before retrying."; exit 1; }
+  fi
+done
 ${RUN_IN_ENV} python -m pip install pyyaml
 ${RUN_IN_ENV} python "${REPO_ROOT}/scripts/setup_third_party.py" deep_robotics_model rl_training sdk_deploy
 git -C "${REPO_ROOT}/third_party/repos/rl_training" submodule update --init --recursive
@@ -93,9 +132,10 @@ conda install -y -n "${ENV_NAME}" -c conda-forge "libstdcxx-ng>=15" || true
 CONDA_PREFIX="$(conda info --base)/envs/${ENV_NAME}" \
   ${RUN_IN_ENV} python "${REPO_ROOT}/third_party/repos/rl_training/scripts/tools/setup_conda_runtime.py" || true
 
-${RUN_IN_ENV} python -c 'import numpy, numba, onnx, onnxruntime, torch
+check_torch
+${RUN_IN_ENV} python -c 'import numpy, numba, onnx, onnxruntime, torch, tensordict, rsl_rl
 from importlib.metadata import version
-assert numpy.__version__ == "1.26.0" and version("rsl-rl-lib") == "5.0.1"
+assert version("tensordict") == "0.8.3" and version("rsl-rl-lib") == "5.0.1"
 print("NumPy", numpy.__version__, "ONNX", onnx.__version__, "ORT", onnxruntime.__version__, "CUDA", torch.cuda.is_available())'
 ${RUN_IN_ENV} python -m pip check
 cat <<EOF
