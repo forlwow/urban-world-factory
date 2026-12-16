@@ -28,12 +28,40 @@ case "$mode" in
             train turn --out "$turn" --iterations "${TURN_ITERS:-3000}" --resume "$(cat "$base/checkpoint.txt")"
         fi
         ;;
-    audit)
+    control|control-check)
+        args=()
+        if [[ $mode == control-check ]]; then args+=(--dry-run); fi
+        python scripts/s10_rl.py control --gpu "$gpu" --out "$runs/rl_0003" "${args[@]}"
+        ;;
+    audit|diagnose|compare|replay)
+        official="${S10_POLICY_ONNX:-third_party/repos/sdk_deploy/src/S10_sdk_deploy/policy/policy.onnx}"
+        if [[ -z ${S10_POLICY_ONNX:-} && ! -f "$official" ]]; then
+            official="../urban-world-factory/$official"
+        fi
+        out="$turn/turn_audit.json"
+        args=()
+        if [[ $mode != audit ]]; then
+            report="$turn/report/turn_0002"
+            if [[ $mode == compare ]]; then
+                report="$runs/rl_0003/report/turn_0003"
+                args+=(--policy "$runs/rl_0003/export/policy.onnx")
+            fi
+            report="${TURN_REPORT:-$report}"
+            if [[ $mode == replay ]]; then
+                python scripts/s10_turn_report.py "$report"
+                exit
+            fi
+            out="$report/turn_audit.json"
+            args+=(--traces)
+        fi
         python scripts/s10_turn_audit.py \
           --xml "${S10_MJCF_XML:-third_party/repos/deep_robotics_model/S10/mjcf/S10.xml}" \
-          --policy "${S10_POLICY_ONNX:-third_party/repos/sdk_deploy/src/S10_sdk_deploy/policy/policy.onnx}" \
+          --policy "$official" \
           --policy "$base/export/policy.onnx" --policy "$turn/export/policy.onnx" \
-          --out "$turn/turn_audit.json"
+          --out "$out" "${args[@]}"
+        if [[ $mode != audit ]]; then
+            python scripts/s10_turn_report.py "$report"
+        fi
         ;;
-    *) echo "usage: bash scripts/s10_rl.sh smoke|base|turn|all|audit [gpu]"; exit 2 ;;
+    *) echo "usage: bash scripts/s10_rl.sh smoke|base|turn|all|control-check|control|audit|diagnose|compare|replay [gpu]"; exit 2 ;;
 esac

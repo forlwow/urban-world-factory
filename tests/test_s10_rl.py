@@ -142,3 +142,60 @@ def test_turn_callback_body_order_and_reset():
     assert step() > first
     env.episode_length_buf.zero_()
     assert step() == first
+
+
+def test_control_replays_budget_and_validates_parent(tmp_path):
+    import json
+
+    rl = script("s10_rl")
+    a = tmp_path / "rl_0001"
+    b = tmp_path / "rl_0002"
+    a.mkdir()
+    (b / "export").mkdir(parents=True)
+    (b / "export/policy.onnx").touch()
+    ck = a / "model_4999.pt"
+    ck.write_bytes(b"fixture")
+    (a / "checkpoint.txt").write_text(str(ck))
+    args = argparse.Namespace(
+        stage="turn",
+        source=ROOT,
+        envs=512,
+        iterations=234,
+        seed=17,
+        resume=ck,
+        out=tmp_path / "rl_0003",
+    )
+    meta = dict(cmd=rl.command(args), source=rl.REV, stage="turn", sha256=rl.digest(ck))
+    (b / "run.json").write_text(json.dumps(meta))
+    args.stage = "control"
+    args.envs, args.iterations, args.seed, args.resume = 1, 2, 3, None
+    rl.configure_control(args)
+    assert (args.envs, args.iterations, args.seed, args.resume) == (512, 234, 17, ck)
+    assert rl.command(args) == meta["cmd"][: -len(rl.TURN)]
+    args.out.mkdir()
+    with pytest.raises(FileExistsError):
+        rl.configure_control(args)
+    ck.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="parent"):
+        rl.configure_control(args)
+
+
+def test_trace_thresholds_and_drift(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    audit = script("s10_turn_audit")
+    turn = audit.Turn(trace=True)
+    for i in range(60):
+        f = np.array([4, 40, 40, 4] if i < 30 or i >= 40 else [40, 4, 4, 40])
+        q = np.array([i * 0.003, i * 0.004])
+        turn.samples.append((0.61 + i * 0.001, q, 0.0, 0.6, f, 0.2 * f, np.ones(4) * 0.01))
+    path = tmp_path / "t.npz"
+    metrics = turn.save(path)
+    assert metrics["xy_peak_m"] == pytest.approx(0.295)
+    assert metrics["slip_distance_m"] == pytest.approx(0.006)
+    assert metrics["slip_m_per_rad"] is None
+    assert metrics["sensitivity"]["5N_20ms"]["switches"] == 0
+    assert metrics["sensitivity"]["5N_10ms"]["switches"] == 2
+    assert metrics["sensitivity"]["2N_10ms"]["switches"] == 0
+    with np.load(path) as d:
+        assert np.allclose(d["clearance_mm"], 10)
+        assert np.allclose(d["slip"][0], [0, 0.2, 0.2, 0])

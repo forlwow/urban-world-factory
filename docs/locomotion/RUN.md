@@ -65,3 +65,38 @@ audit 将官方、基线、转向三组结果写入 rl_0002/turn_audit.json。�
 | −1.0 | −1.084 | 9.0% | 39.4% |
 
 各档均未形成满足上述持续时间的交替。验收先检查转速跟踪、倾角与平地回归，再比较每档两组占比差、有效切换次数和四轮承重侧滑。停转、腾空或整体抬升不能判为改善。若要单独归因于奖励修改，应从同一检查点按 base 配置继续相同更新次数作为额外对照。
+
+## RL-0003 同预算对照与逐轮复测
+
+在 RL checkout 内执行。先激活 isaac_s10_rl。选空闲的物理卡，下面以 0 为例。
+
+```bash
+bash scripts/s10_rl.sh control-check 0
+bash scripts/s10_rl.sh control 0
+```
+
+control-check 仅读取训练记录和检查点，不占 GPU，不检查可用显存。control 从 rl_0001/checkpoint.txt 指向的 PPO 文件恢复，校验其 SHA256 与 rl_0002/run.json 中父检查点一致，复用后者实际的环境数、迭代预算和种子，保留官方任务默认采样和奖励。输出到新的 rl_0003，拒绝覆盖。不使用 ENVS 和 TURN_ITERS 覆盖对照预算。比较 0002 与 0003 只能评估采样和奖励的合并效应。
+
+在 world 环境执行。需要 MuJoCo、ONNX Runtime、matplotlib、Pillow、支持 libx264 的 ffmpeg 和可用的离屏渲染后端。官方策略先读取 S10_POLICY_ONNX，否则依次查当前 checkout 和同级 urban-world-factory 下的 sdk_deploy。可用 S10_MJCF_XML 指定 S10 模型。普通 audit 保持原有汇总模式。
+
+```bash
+source scripts/env_workspace.sh
+bash scripts/s10_rl.sh diagnose
+# 等 rl_0003 完成后可直接运行四策略评测，也可跳过上面的三策略评测
+bash scripts/s10_rl.sh compare
+```
+
+diagnose 的目录是 $WM_DATA_ROOT/02_runs/rl_0002/report/turn_0002，compare 是 rl_0003/report/turn_0003。两个命令都要求新目录，可用 TURN_REPORT 指定其他路径。每档 12 秒、逐毫秒记录。turn_review.zip 包含 JSON、六张图及正负 1 rad/s 两段同步视频。逐轮 NPZ 留在本机，p 和 c 分别是 JSON 策略与工况的零起始下标。视频上方为俯视，下方为侧视，镜头跟随机身平移，方位固定。每段先正常播放，随后以 0.25 倍回放第 1 到 3 秒。浅绿色为承重，橙色为卸载。
+
+若生成图表或视频失败，保留已写出的 JSON 和 NPZ。修复环境后用已有记录回放，无需重复仿真。回放需保持原始 XML 和引用的网格可用。
+
+```bash
+export TURN_REPORT="$WM_DATA_ROOT/02_runs/rl_0002/report/turn_0002"
+python scripts/s10_turn_report.py "$TURN_REPORT" --plots-only
+bash scripts/s10_rl.sh replay
+unset TURN_REPORT
+```
+
+- sensitivity 以 2、5、10 N 和 5、10、20、40 ms 重算对角切换。占比包含短暂卸载，持续时间只筛选切换计数。主判据保持 5 N 和 20 ms。
+- clearance_mm 是碰撞体与地平面的有符号最小距离，轻微负数表示接触穿透。lift_p95_mm 仍为轮心高度分位差。xy_peak_m 和 xy_end_m 从首个物理采样点算起，覆盖启动段。
+- slip_distance_m 对每毫秒四轮承重横向速率的算术均值积分，未承重轮贡献零。slip_m_per_rad 除以同期绝对角速度积分，接近零转角时为 null。两项与原有按力加权的 lateral_mps 分开读。与速度、轮地统计一样跳过前 0.6 秒。先判断是否按指令转动，再比较侧滑和交替。

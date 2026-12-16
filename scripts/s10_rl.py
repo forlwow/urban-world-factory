@@ -115,7 +115,32 @@ def command(args):
     return cli
 
 
+def configure_control(args):
+    """Replay the actual RL-0002 budget from its parent without turn overrides."""
+    runs = args.out.resolve().parent
+    turn = runs / "rl_0002"
+    meta = json.loads((turn / "run.json").read_text())
+    cli = meta["cmd"]
+    args.resume = Path((runs / "rl_0001/checkpoint.txt").read_text().strip())
+    if meta["stage"] != "turn" or digest(args.resume) != meta["sha256"]:
+        raise ValueError("RL-0001 checkpoint differs from RL-0002 parent")
+    if meta["source"] != REV or not (turn / "export/policy.onnx").is_file():
+        raise ValueError("Expected completed RL-0002 with pinned source")
+    for flag, attr in [
+        ("--num_envs", "envs"),
+        ("--max_iterations", "iterations"),
+        ("--seed", "seed"),
+    ]:
+        setattr(args, attr, int(cli[cli.index(flag) + 1]))
+    if cli[2:] != command(argparse.Namespace(**{**vars(args), "stage": "turn"}))[2:]:
+        raise ValueError("Unexpected RL-0002 training arguments")
+    if args.out.exists():
+        raise FileExistsError(args.out)
+
+
 def train(args):
+    if args.stage == "control":
+        configure_control(args)
     if min(args.envs, args.iterations) < 1 or min(args.seed, args.gpu) < 0:
         raise ValueError("Check envs, iterations, seed and gpu")
     args.source = args.source.resolve()
@@ -207,6 +232,8 @@ def train(args):
     last = max(files, key=lambda p: int(p.stem.split("_")[-1]))
     if args.stage == "turn" and "turn_reward" not in (last.parent / "params/env.yaml").read_text():
         raise RuntimeError("Turn reward missing from resolved configuration")
+    if args.stage == "control" and "turn_reward" in (last.parent / "params/env.yaml").read_text():
+        raise RuntimeError("Unexpected turn reward in control")
     elapsed = time.monotonic() - start
     meta.update(
         elapsed_s=elapsed,
@@ -220,7 +247,7 @@ def train(args):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("stage", choices=["base", "turn", "export"])
+    p.add_argument("stage", choices=["base", "turn", "control", "export"])
     p.add_argument("--source", type=Path, default=ROOT / "third_party/repos/rl_training")
     p.add_argument("--gpu", type=int, default=0)
     p.add_argument("--envs", type=int, default=2048)
